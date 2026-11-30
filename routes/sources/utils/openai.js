@@ -1,6 +1,8 @@
 // routes/sources/utils/openai.js
 
 const OpenAI = require("openai");
+const { setTimeout: delay } = require("node:timers/promises");
+const { isProviderLimitError, runProviderCall } = require("../../../services/providerBudget");
 
 const PROVIDERS = {
   openai: {
@@ -23,8 +25,8 @@ const clientCache = {};
 
 function getClient(providerName) {
   const name = providerName || process.env.AI_PROVIDER || "openai";
+  if (!Object.hasOwn(PROVIDERS, name)) throw new Error("Неизвестный провайдер модели.");
   const cfg = PROVIDERS[name];
-  if (!cfg) throw new Error(`Unknown AI provider: "${name}"`);
 
   // Ключ из .env/секретов часто приезжает с пробелом, переводом строки или
   // кавычками по краям — провайдер на такой ключ отвечает "Incorrect API key",
@@ -37,12 +39,13 @@ function getClient(providerName) {
 
   const cacheKey = `${name}:${apiKey}`;
   if (!clientCache[cacheKey]) {
-    // Логируем длину, а не сам ключ: этого хватает, чтобы поймать обрезанный
-    // или частично скопированный ключ, и не утекает секрет.
-    console.log(
-      `[${name}] client init: baseURL=${cfg.baseURL}, keyLen=${apiKey.length}, keyPrefix=${apiKey.slice(0, 6)}…`,
-    );
-    clientCache[cacheKey] = new OpenAI({ apiKey, baseURL: cfg.baseURL });
+    clientCache[cacheKey] = new OpenAI({
+      apiKey,
+      baseURL: cfg.baseURL,
+      maxRetries: 0,
+      logLevel: "off",
+      fetchOptions: { redirect: "error" },
+    });
   }
 
   return {
@@ -236,9 +239,10 @@ function paramFix(err, params, { searchRequired = false } = {}) {
 /**
  * Отказ провайдера — человеческим языком, с названием модели.
  *
- * Уходит прямо в интерфейс. Исходный текст провайдера пишется в лог сервера.
+ * Уходит прямо в интерфейс. Текст провайдера может содержать переданные данные.
  */
 function describeApiError(err, model, { timeoutMs, searchRequired } = {}) {
+  if (isProviderLimitError(err)) return err.message;
   const who = model ? `Модель «${model}»` : "Модель";
   const text = apiErrorText(err);
 
@@ -282,7 +286,7 @@ function describeApiError(err, model, { timeoutMs, searchRequired } = {}) {
   if (searchRequired && /search/i.test(text)) {
     return `${who} не умеет искать в интернете — для поиска источников выберите другую модель.`;
   }
-  return `${who}: ${text}`;
+  return `${who}: сервис не смог обработать запрос.`;
 }
 
 /** Запрос оборвали мы сами (signal): отменили расчёт. */
@@ -290,19 +294,9 @@ function isAborted(err) {
   return err instanceof OpenAI.APIUserAbortError || err?.name === "AbortError";
 }
 
-/** Пауза, которую обрывает отмена запроса. */
-function pause(ms, signal) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-  });
+function logApiError(name, context, err) {
+  const status = Number.isInteger(err?.status) ? err.status : "нет HTTP-статуса";
+  console.error(`[${name}] ${context}: ${status}`);
 }
 
 /** Отказ, который стоит повторить: перегрузка, сбой сервиса, обрыв связи. */
@@ -310,6 +304,21 @@ function isTransient(err) {
   if (err instanceof OpenAI.APIConnectionTimeoutError) return false;
   if (err instanceof OpenAI.APIConnectionError) return true;
   return err?.status === 429 || err?.status >= 500;
+}
+
+async function runModelCall(operation, { timeoutMs, signal }) {
+  return runProviderCall(async () => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const callSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      const result = await operation(callSignal);
+      callSignal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (timeout.aborted && !signal?.aborted) throw new OpenAI.APIConnectionTimeoutError();
+      throw error;
+    }
+  }, { signal });
 }
 
 /**
@@ -330,29 +339,26 @@ async function createChat(client, params, { timeoutMs, name, searchRequired, sig
 
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
-      const resp = await client.chat.completions.create(current, {
+      const resp = await runModelCall((signal) => client.chat.completions.create(current, {
         timeout: timeoutMs,
-        maxRetries: 0,
-        ...(signal ? { signal } : {}),
-      });
+        signal,
+      }), { timeoutMs, signal });
       return { resp, fixes, ms: Date.now() - t0 };
     } catch (err) {
-      if (signal?.aborted || isAborted(err)) throw err;
+      if (isProviderLimitError(err) || signal?.aborted || isAborted(err)) throw err;
       const fix = paramFix(err, current, { searchRequired });
       if (fix) {
         fixes.push(fix.note);
         console.warn(
-          `[${name}] model=${current.model}: ${fix.note} (${apiErrorText(err)}) — повторяю`,
+          `[${name}] model=${current.model}: ${fix.note} — повторяю`,
         );
         current = fix.params;
         continue;
       }
       if (isTransient(err) && transientLeft > 0) {
         transientLeft--;
-        console.warn(
-          `[${name}] model=${current.model}: ${apiErrorText(err)} — повторяю через 3 с`,
-        );
-        await pause(3000, signal);
+        console.warn(`[${name}] model=${current.model}: временный сбой — повторяю через 3 с`);
+        await delay(3000, undefined, { signal });
         continue;
       }
       err.fixes = fixes;
@@ -360,6 +366,23 @@ async function createChat(client, params, { timeoutMs, name, searchRequired, sig
     }
   }
   throw new Error(`[${name}] слишком много поправок к запросу: ${fixes.join("; ")}`);
+}
+
+/** Один явный повтор при временном сбое. Каждая попытка проходит через квоту. */
+async function createResponses(client, params, { timeoutMs, signal, read }) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runModelCall(async (signal) => {
+        const response = await client.responses.create(params, { timeout: timeoutMs, signal });
+        return read ? await read(response) : response;
+      }, { timeoutMs, signal });
+    } catch (err) {
+      if (attempt >= 1 || isProviderLimitError(err) || signal?.aborted || isAborted(err) || !isTransient(err)) {
+        throw err;
+      }
+      await delay(3000, undefined, { signal });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -763,26 +786,13 @@ function buildSourcesSchema(maxItems) {
   };
 }
 
-function extractApiError(err) {
-  console.error("[AI debug] error status:", err?.status);
-  console.error("[AI debug] error.error:", JSON.stringify(err?.error, null, 2));
-  console.error("[AI debug] error.message:", err?.message);
-  console.error("[AI debug] error.code:", err?.code);
-  if (err?.error?.message) return err.error.message;
-  if (err?.message) return err.message;
-  if (typeof err?.body === "string" && err.body) return err.body;
-  if (err?.body?.message) return err.body.message;
-  if (err?.status) return `API returned status ${err.status}`;
-  return String(err);
-}
-
 /**
  * Ответ поиска пришёл текстом, а не JSON (qwen3.8-flash 2026-11-13: «ответила
  * обычным текстом вместо списка источников»). Повторять поиск — ещё 1–2
  * минуты и тот же риск, поэтому найденное переводим в JSON отдельным коротким
  * запросом без поиска. Адреса — только из списка найденных поиском страниц.
  */
-async function searchTextToJson({ client, model, text, searched, maxItems, timeoutMs, name }) {
+async function searchTextToJson({ client, model, text, searched, maxItems, timeoutMs, name, signal }) {
   const schema = buildSourcesSchema(maxItems);
   const urls = [...new Set(searched)].slice(0, 80);
   const params = withThinking({
@@ -801,7 +811,7 @@ async function searchTextToJson({ client, model, text, searched, maxItems, timeo
     max_tokens: 16000,
     response_format: { type: "json_schema", json_schema: { name: "technology_sources", schema, strict: true } },
   });
-  const { resp } = await createChat(client, params, { timeoutMs: Math.min(timeoutMs, 3 * 60 * 1000), name, searchRequired: false });
+  const { resp } = await createChat(client, params, { timeoutMs: Math.min(timeoutMs, 3 * 60 * 1000), name, searchRequired: false, signal });
   return resp.choices?.[0]?.message?.content || "";
 }
 
@@ -825,7 +835,7 @@ async function searchTextToJson({ client, model, text, searched, maxItems, timeo
  * страниц, найденных поиском: по ним сервер выбрасывает источники с
  * выдуманными адресами (routes/step/utils/verifySources.js).
  */
-async function qwenResponsesSearch({ client, model, prompt, brief, query, maxItems, timeoutMs, name }) {
+async function qwenResponsesSearch({ client, model, prompt, brief, query, maxItems, timeoutMs, name, signal }) {
   const t0 = Date.now();
   const schema = buildSourcesSchema(maxItems);
   const instructions = [
@@ -838,7 +848,8 @@ async function qwenResponsesSearch({ client, model, prompt, brief, query, maxIte
     "ФОРМАТ ОТВЕТА. Ниже — JSON Schema: описание формата, а НЕ ответ. Верни один JSON-объект с данными, заполненный по ней, без пояснений вне JSON.\n" +
       JSON.stringify(schema),
   ].join("\n\n");
-  const stream = await client.responses.create(
+  const final = await createResponses(
+    client,
     {
       model,
       instructions,
@@ -852,14 +863,20 @@ async function qwenResponsesSearch({ client, model, prompt, brief, query, maxIte
       enable_thinking: false,
       stream: true,
     },
-    { timeout: timeoutMs },
+    {
+      timeoutMs,
+      signal,
+      async read(stream) {
+        let final = null;
+        for await (const ev of stream) {
+          if (/^response\.(completed|incomplete|failed)$/.test(ev?.type)) final = ev.response;
+        }
+        return final;
+      },
+    },
   );
-  let final = null;
-  for await (const ev of stream) {
-    if (/^response\.(completed|incomplete|failed)$/.test(ev?.type)) final = ev.response;
-  }
   if (!final) throw new Error("поиск не вернул итог");
-  if (final.status === "failed") throw new Error(final.error?.message || "поиск не удался");
+  if (final.status === "failed") throw new Error("поиск не удался");
   const searched = [];
   const queries = [];
   for (const it of final.output || []) {
@@ -876,13 +893,14 @@ async function qwenResponsesSearch({ client, model, prompt, brief, query, maxIte
   const fixes = [];
   if (searched.length && !pickItems(safeJsonParse(text))?.length && text.trim()) {
     try {
-      const json = await searchTextToJson({ client, model, text, searched, maxItems, timeoutMs, name });
+      const json = await searchTextToJson({ client, model, text, searched, maxItems, timeoutMs, name, signal });
       if (pickItems(safeJsonParse(json))?.length) {
         text = json;
         fixes.push("ответ поиска пришёл текстом — переведён в JSON без повторного поиска");
       }
     } catch (e) {
-      console.warn(`[${name}] перевод ответа поиска в JSON не удался: ${e.message}`);
+      if (isProviderLimitError(e) || signal?.aborted || isAborted(e)) throw e;
+      logApiError(name, "перевод ответа поиска в JSON не удался", e);
     }
   }
   // Поиска не было — адреса из ответа модель взяла из памяти; пусть лучше
@@ -925,6 +943,7 @@ async function callOpenAIResponses({
   model,
   timeoutMs = 35 * 60 * 1000,
   allowedDomains,
+  signal,
 }) {
   const { client, defaultModel, name } = getClient(provider);
   const isQwen = name === "qwen";
@@ -937,11 +956,11 @@ async function callOpenAIResponses({
   if (isQwen && query && String(process.env.QWEN_SEARCH_MODE || "responses").toLowerCase() !== "chat") {
     const searchModel = process.env.QWEN_SEARCH_MODEL || effectiveModel;
     try {
-      return await qwenResponsesSearch({ client, model: searchModel, prompt, brief, query, maxItems, timeoutMs, name });
+      return await qwenResponsesSearch({ client, model: searchModel, prompt, brief, query, maxItems, timeoutMs, name, signal });
     } catch (err) {
-      const why = apiErrorText(err) || err?.message || String(err);
-      console.warn(`[${name}] поиск через Responses API не удался (${why}) — обычный поиск`);
-      searchFixes.push(`поиск со списком найденных страниц не удался (${String(why).slice(0, 120)}) — обычный поиск`);
+      if (isProviderLimitError(err) || signal?.aborted) throw err;
+      logApiError(name, "поиск через Responses API не удался, пробую обычный поиск", err);
+      searchFixes.push("поиск со списком найденных страниц не удался — обычный поиск");
     }
   }
 
@@ -987,14 +1006,15 @@ async function callOpenAIResponses({
         timeoutMs,
         name,
         searchRequired: true,
+        signal,
       });
       const allFixes = [...searchFixes, ...fixes];
       const out = chatToResponsesFormat(resp, { model: effectiveModel, fixes: allFixes, ms });
       logDone(name, effectiveModel, { fixes: allFixes, ms }, out);
       return out;
     } catch (err) {
-      extractApiError(err);
-      console.error(`[${name}] callOpenAIResponses error:`, apiErrorText(err));
+      if (isProviderLimitError(err) || signal?.aborted || isAborted(err)) throw err;
+      logApiError(name, "callOpenAIResponses", err);
       throw new Error(
         describeApiError(err, effectiveModel, { timeoutMs, searchRequired: true }),
       );
@@ -1039,13 +1059,10 @@ async function callOpenAIResponses({
   );
 
   try {
-    const response = await client.responses.create(params, {
-      timeout: timeoutMs,
-    });
-    return response;
+    return await createResponses(client, params, { timeoutMs, signal });
   } catch (err) {
-    const msg = extractApiError(err);
-    console.error(`[${name}] callOpenAIResponses error:`, msg);
+    if (isProviderLimitError(err) || signal?.aborted || isAborted(err)) throw err;
+    logApiError(name, "callOpenAIResponses", err);
     throw new Error(
       describeApiError(err, effectiveModel, { timeoutMs, searchRequired: true }),
     );
@@ -1100,12 +1117,12 @@ async function callOpenAIResponsesRaw({
       logDone(name, effectiveModel, { fixes, ms }, out);
       return out;
     } catch (err) {
+      if (isProviderLimitError(err)) throw err;
       if (signal?.aborted || isAborted(err)) {
         console.log(`[${name}] callOpenAIResponsesRaw: запрос отменён`);
-        throw new Error(describeApiError(err, effectiveModel, { timeoutMs }));
+        throw err;
       }
-      extractApiError(err);
-      console.error(`[${name}] callOpenAIResponsesRaw error:`, apiErrorText(err));
+      logApiError(name, "callOpenAIResponsesRaw", err);
       throw new Error(describeApiError(err, effectiveModel, { timeoutMs, searchRequired }));
     }
   }
@@ -1121,18 +1138,14 @@ async function callOpenAIResponsesRaw({
   );
 
   try {
-    const response = await client.responses.create(effectivePayload, {
-      timeout: timeoutMs,
-      ...(signal ? { signal } : {}),
-    });
-    return response;
+    return await createResponses(client, effectivePayload, { timeoutMs, signal });
   } catch (err) {
+    if (isProviderLimitError(err)) throw err;
     if (signal?.aborted || isAborted(err)) {
       console.log(`[${name}] callOpenAIResponsesRaw: запрос отменён`);
-      throw new Error(describeApiError(err, effectiveModel, { timeoutMs }));
+      throw err;
     }
-    const msg = extractApiError(err);
-    console.error(`[${name}] callOpenAIResponsesRaw error:`, msg);
+    logApiError(name, "callOpenAIResponsesRaw", err);
     throw new Error(describeApiError(err, effectiveModel, { timeoutMs, searchRequired }));
   }
 }
@@ -1171,8 +1184,8 @@ async function callChatTools({ messages, tools, toolChoice = "auto", provider, m
       fixes,
     };
   } catch (err) {
-    if (signal?.aborted || isAborted(err)) throw new Error(describeApiError(err, effectiveModel, { timeoutMs }));
-    console.error(`[${name}] callChatTools error:`, apiErrorText(err));
+    if (isProviderLimitError(err) || signal?.aborted || isAborted(err)) throw err;
+    logApiError(name, "callChatTools", err);
     throw new Error(describeApiError(err, effectiveModel, { timeoutMs }));
   }
 }

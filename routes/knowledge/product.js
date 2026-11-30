@@ -97,8 +97,9 @@ function productStages(ioJson, want) {
 /**
  * @param conn  адаптер PostgreSQL (db/sql.js) базы источников
  * @param pool  пул PostgreSQL (библиотека графов; null — без графов)
+ * @param includeBalances  читать сохранённые расчёты из общей базы
  */
-async function productCard(conn, name, { pool = null } = {}) {
+async function productCard(conn, name, { pool = null, includeBalances = true } = {}) {
   const keys = localStore.productKeys(name);
   const ident = identify(name);
   if (!keys.length) return null;
@@ -231,9 +232,10 @@ async function productCard(conn, name, { pool = null } = {}) {
   }
 
   // ---------- расчёты баланса ----------
-  const pk = JSON.stringify(productKey(name));
-  const balances = (
-    await conn.all(
+  let balances = [];
+  if (includeBalances) {
+    const pk = JSON.stringify(productKey(name));
+    const rows = await conn.all(
       `SELECT id, title, status, created_at,
               CASE WHEN strpos(targets_key, ?) > 0 THEN 'target' ELSE 'input' END AS role
        FROM balances
@@ -242,8 +244,9 @@ async function productCard(conn, name, { pool = null } = {}) {
       pk,
       pk,
       pk,
-    )
-  ).map((b) => ({ id: b.id, title: b.title, status: b.status, role: b.role, createdAt: b.created_at }));
+    );
+    balances = rows.map((b) => ({ id: b.id, title: b.title, status: b.status, role: b.role, createdAt: b.created_at }));
+  }
 
   const canon = ident?.canon || null;
   return {

@@ -19,8 +19,8 @@ const { mentionedNodes } = require("./mentions");
 const MAX_CARDS = 2;
 
 /**
- * @returns {{ text: string, steps: { name, args, summary }[] }} text — для
- *   промпта ("" — справки нет), steps — для «Что смотрел ИИ».
+ * @returns {{ facts: object, steps: { name, args, summary }[] }} facts — для
+ *   сообщения с данными, steps — для «Что смотрел ИИ».
  */
 async function prefetchContext(slice, message, { runTool, ctx } = {}) {
   const found = mentionedNodes(slice, message);
@@ -32,10 +32,10 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
     ...(slice.selectedLabel ? [slice.selectedLabel] : []),
     ...found.products.map((p) => p.label),
   ].filter((n, i, all) => all.indexOf(n) === i);
-  const nodes = productNames.map((n) => graphNode(slice, n)).filter((n) => n.found);
+  const nodes = productNames.map((name) => openGraphNode(slice, name)).filter((n) => n.found);
   if (nodes.length) {
     facts.graphNodes = nodes;
-    steps.push({ name: "graph_node", args: { names: productNames }, summary: `справка: узлы графа — ${nodes.map((n) => `«${n.nodes[0]}»`).join(", ")}` });
+    steps.push({ name: "graph_node", args: { names: productNames }, summary: `справка: узлы графа — ${nodes.map((n) => `«${n.nodes?.[0] ?? n.transformations[0].transformation}»`).join(", ")}` });
   }
   if (found.transformations.length) {
     facts.transformations = found.transformations.map((t) => ({ transformation: t.label, inputs: t.inputs, outputs: t.outputs }));
@@ -61,17 +61,21 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
           cards.push({ product: name, ...out.result });
           steps.push({ name: "product_card", args: { name }, summary: `справка: ${out.summary}` });
         }
-      } catch (e) {
-        console.warn(`[chat] справка: карточка «${name}»:`, e.message);
+      } catch {
+        console.warn("[chat] product card prefetch failed");
       }
     }
     if (cards.length) facts.productCards = cards;
   }
 
-  const text = Object.keys(facts).length
-    ? `СПРАВКА (сервер собрал до ответа — опирайся на неё; подробности — инструментами):\n${JSON.stringify(facts)}`
-    : "";
-  return { text, steps };
+  return { facts, steps };
 }
 
-module.exports = { prefetchContext };
+function openGraphNode(slice, name) {
+  const node = graphNode(slice, name);
+  if (!node.nodes) return node;
+  const products = findProducts(slice, name).slice(0, 20).map(({ id, label }) => ({ id, label }));
+  return { ...node, products };
+}
+
+module.exports = { prefetchContext, openGraphNode };
