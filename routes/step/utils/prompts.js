@@ -12,28 +12,17 @@ const path = require("path");
 
 const { promptsVersion } = require("./promptVersion");
 
-/**
- * Промпты v4 (владелец, 2026-11-17) — дословно, файлами в
- * routes/step/prompts-v4/: так их удобно сверять и править, и они не
- * смешиваются с прежними. С 2026-11-18 действуют прежние (ниже); v4 —
- * по STEP_PROMPTS=v4 без git (promptVersion.js).
- */
-const V4_DIR = path.join(__dirname, "../prompts-v4");
-const v4Cache = new Map();
-function v4(name) {
-  if (!v4Cache.has(name)) v4Cache.set(name, fs.readFileSync(path.join(V4_DIR, `${name}.txt`), "utf8").trim());
-  return v4Cache.get(name);
+const templateCache = new Map();
+function loadTemplate(version, name) {
+  const file = path.join(__dirname, `../prompts-${version}/${name}.txt`);
+  if (!templateCache.has(file)) templateCache.set(file, fs.readFileSync(file, "utf8").trim());
+  return templateCache.get(file);
 }
 
-/**
- * Промпт поиска источников v4. В тексте {EXPAND_PRODUCT} и {ПРОДУКТ} —
- * ссылки правил на параметры («если {EXPAND_PRODUCT} реально подставлен…»),
- * поэтому значения не вписываются в правила, а идут строками параметров
- * перед ними; {N} — число источников.
- */
-function v4SourcesPrompt(direction, productName, maxItems) {
+// Имена переменных в правилах остаются ссылками на параметры выше шаблона.
+function versionedSourcesPrompt(version, direction, productName, maxItems) {
   const name = String(productName || "").trim();
-  const text = v4(direction === "up" ? "sources-up" : "sources-down").split("{N}").join(String(maxItems));
+  const text = loadTemplate(version, direction === "up" ? "sources-up" : "sources-down").split("{N}").join(String(maxItems));
   return [
     "Параметры сервера:",
     `EXPAND_PRODUCT: ${name}`,
@@ -1617,8 +1606,8 @@ function legacySearchBrief(productName, direction = "down", maxItems = 5) {
 }
 
 /**
- * Короткая задача поиска v4 для Responses API. Полный промпт источников v4
- * (23 тыс. знаков) в инструкции поиска не идёт: длинная инструкция и
+ * Короткая задача поиска v4/v5 для Responses API. Полный промпт источников
+ * в этом режиме в инструкции поиска не идёт: длинная инструкция и
  * требование «крупных фрагментов» заставляли модель искать снова и снова —
  * до 27 поисков и 5 минут (2026-11-14); крупный текст страницы сервер и так
  * берёт сам (verifySources.js, pageExcerpt). Из v4 сюда — то, что нужно
@@ -1628,7 +1617,7 @@ function legacySearchBrief(productName, direction = "down", maxItems = 5) {
  * пишет (треть их текста — и секунды поиска): сервер дописывает их, когда
  * собирает блок обобщения (utils/searchHints.js).
  */
-function v4SearchBrief(productName, direction = "down", maxItems = 5) {
+function versionedSearchBrief(version, productName, direction, maxItems) {
   const name = String(productName || "").trim();
   const intent =
     direction === "up"
@@ -1641,24 +1630,30 @@ function v4SearchBrief(productName, direction = "down", maxItems = 5) {
     "Подходят технологические описания, справочники, учебные пособия, патенты, тех. бюллетени, отраслевые обзоры и стандарты с текстом о процессе. Не подходят новости без технологии, магазины, форумы, списки применений без процесса.",
     `Для каждой страницы: название; URL — только из найденного поиском в этом запросе; access_hint — open html или text pdf; technology_description — первой строкой «search_product: ${name}», дальше 3–6 предложений близко к тексту страницы о стадиях, входах и выходах; evidence_snippets — 1–3 короткие цитаты о материальных связях и, если есть, о промышленной эксплуатации.`,
     `inputs_outputs_hint — по одной строке на стадию одного маршрута: «Маршрут R1 | Стадия S1 | industrial_status=confirmed|not_confirmed|unclear | Входы: [A {role=business_product}, B {role=process_feed}] | Выходы: [C {role=основной продукт}, D {role=товарный сопродукт}] | input_completeness=complete|partial|unknown | output_completeness=complete|partial|unknown». Адрес страницы и продукт поиска в строках не пиши — сервер допишет их сам. Одна строка — одно превращение одной стадии: разные применения продукта (волокно, литьё, компаунды) — разные маршруты R1, R2…, а не одна стадия с выходами разных процессов. Воду, пар, газы, отходы и технологические среды в «Выходы» не пиши, если страница не называет их товарным продуктом. Продукт в строке — одно полное название, понятное без страницы, с заглавной: «Гранулы нейлона 6,6», а не «Гранулы» и не «гранулы/чипсы». Роли входов: business_product, material_intermediate, process_feed, utility, catalyst_or_auxiliary, role_unclear. industrial_status=confirmed — только если технологический источник (справочник, ИТС, учебник, отчёт о технологии, описание установки или завода) прямо подтверждает промышленную эксплуатацию этого маршрута; патент или статья сами по себе — not_confirmed или unclear; страница продавца, каталог или перечень применений («используется в производстве…») без описания процесса — unclear. Граница стадии неясна — «Стадия UNRESOLVED». Роль или полноту, которых страница не подтверждает, не придумывай.`,
+    ...(version === "v5" ? [
+      "Для v5: нетоварные побочные продукты укажи отдельно от товарных выходов, только если источник явно описывает их образование. После «Выходы: [...]» добавь «Побочные продукты: [название {role=побочный продукт}]» или «Побочные продукты: []». Отходы, рециклы, продувки и примеси оставь в описании. Для сборки сохраняй физически входящие в изделие узлы и детали, отличай функционально разные материалы и товарные марки. Полнота complete допустима только при положительном доказательстве полного состава; при отсутствии данных используй partial или unknown. Не выдавай совпадение названий за доказательство тождественности стадий. Для industrial_status=confirmed приведи отдельное свидетельство эксплуатации.",
+    ] : []),
     "Подробный текст страницы сервер загрузит сам — не ищи повторно ради него.",
   ].join("\n\n");
 }
 
 /** Короткая задача поиска — действующей версии промптов. */
 function stepSearchBrief(productName, direction = "down", maxItems = 5) {
-  return promptsVersion() === "v4"
-    ? v4SearchBrief(productName, direction, maxItems)
-    : legacySearchBrief(productName, direction, maxItems);
+  const version = promptsVersion();
+  return version === "legacy"
+    ? legacySearchBrief(productName, direction, maxItems)
+    : versionedSearchBrief(version, productName, direction, maxItems);
 }
 
 /** Полный промпт поиска источников — действующей версии. */
 function buildStepSourcesPromptDown(productName, maxItems) {
-  return promptsVersion() === "v4" ? v4SourcesPrompt("down", productName, maxItems) : legacySourcesPromptDown(productName, maxItems);
+  const version = promptsVersion();
+  return version === "legacy" ? legacySourcesPromptDown(productName, maxItems) : versionedSourcesPrompt(version, "down", productName, maxItems);
 }
 
 function buildStepSourcesPromptUp(productName, maxItems) {
-  return promptsVersion() === "v4" ? v4SourcesPrompt("up", productName, maxItems) : legacySourcesPromptUp(productName, maxItems);
+  const version = promptsVersion();
+  return version === "legacy" ? legacySourcesPromptUp(productName, maxItems) : versionedSourcesPrompt(version, "up", productName, maxItems);
 }
 
 function stringifyExistingChain(chain) {
@@ -1689,12 +1684,12 @@ function formatBlocksForPrompt(blocks) {
  * Промпт обобщения по умолчанию — действующей версии (окно «Редактировать
  * промпт обобщения» показывает его же).
  */
-function stepAggregateDefaults(direction = "down") {
+function stepAggregateDefaults(direction = "down", version = promptsVersion()) {
   const isUp = direction === "up";
-  if (promptsVersion() === "v4") {
+  if (version !== "legacy") {
     return {
-      system: v4(isUp ? "aggregate-up-system" : "aggregate-down-system"),
-      template: v4(isUp ? "aggregate-up-user" : "aggregate-down-user"),
+      system: loadTemplate(version, isUp ? "aggregate-up-system" : "aggregate-down-system"),
+      template: loadTemplate(version, isUp ? "aggregate-up-user" : "aggregate-down-user"),
     };
   }
   return {
@@ -1718,14 +1713,12 @@ function withDataDivider(template) {
  * сервер подставлял туда только родословную, и модель получала «<<<BLOCKS>>>»
  * вместо текстов источников.
  *
- * v4: раскрываемый продукт — EXPAND_PRODUCT (он же TARGET_PRODUCT: шаг
- * строится от него). SOURCE_CURRENT_PRODUCT сервер не знает — источники
- * бывают взяты у предка, — и передаёт «не передан»: тогда обобщение сверяет
- * маркеры search_product в блоках само. В SYSTEM v4 плейсхолдеры — ссылки
- * правил («если <<<EXPAND_PRODUCT>>> реально подставлен…»), их не заполняем.
+ * Имена параметров в системном шаблоне v4/v5 — ссылки на поля USER.
+ * Поисковый продукт задаётся только при наличии подтверждающей метки.
  */
 function buildStepAggregatePrompts({
   productName,
+  sourceCurrentProduct,
   existingChain,
   blocks,
   ancestorProducts = [],
@@ -1745,12 +1738,12 @@ function buildStepAggregatePrompts({
 
   // UP — зеркало DOWN: якорь становится ВЫХОДОМ, ищем входные прекурсоры.
   const version = promptsVersion();
-  const defaults = stepAggregateDefaults(direction);
+  const defaults = stepAggregateDefaults(direction, version);
   const product = String(productName || "").trim();
   const values = {
     TARGET_PRODUCT: product,
     EXPAND_PRODUCT: product,
-    SOURCE_CURRENT_PRODUCT: "не передан",
+    SOURCE_CURRENT_PRODUCT: sourceCurrentProduct || "не передан",
     EXISTING_CHAIN: chainText || "[]",
     LINEAGE: lineageText,
     BLOCKS: blocksText,
@@ -1768,10 +1761,10 @@ function buildStepAggregatePrompts({
   // 2026-11-17, 4 кейса из 4). Как в прежнем шаблоне — черта перед ними; сам
   // текст владельца в файле не меняется.
   const userTemplate =
-    customUser || (version === "v4" ? withDataDivider(defaults.template) : defaults.template);
+    customUser || (version !== "legacy" ? withDataDivider(defaults.template) : defaults.template);
 
   return {
-    SYSTEM: customSystem ? fill(customSystem) : version === "v4" ? defaults.system : fill(defaults.system),
+    SYSTEM: customSystem ? fill(customSystem) : version !== "legacy" ? defaults.system : fill(defaults.system),
     USER_PROMPT: fill(userTemplate),
     lineageText,
     version,

@@ -6,6 +6,7 @@
 // После основного вызова делается быстрый второй вызов для оценки
 // достаточности источников для новых продуктов шага.
 
+const { sufficiencyOf } = require("./utils/aggregateSufficiency");
 const express = require("express");
 const router = express.Router();
 
@@ -454,6 +455,15 @@ router.post("/gpt/step/build", async (req, res) => {
     return res
       .status(400)
       .json({ success: false, error: "techText is required" });
+  }
+
+  const sufficiency = sufficiencyOf(techText);
+  if (sufficiency === "partial" || sufficiency === "unresolved") {
+    return res.status(422).json({
+      success: false,
+      sufficiency,
+      error: "Обобщение не подтверждает полный шаг. Дополните источники и повторите обобщение.",
+    });
   }
 
   if (farSideEmpty(techText, direction)) {

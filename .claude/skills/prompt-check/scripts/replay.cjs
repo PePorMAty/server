@@ -231,13 +231,13 @@ async function ask(body, tail = "", { raw = false } = {}) {
           // в правилах («если сервер передал <<<SOURCE_CURRENT_PRODUCT>>>…») —
           // заполненными должны быть подстановки запроса; данные отделены
           // чертой «ВХОДНЫЕ ДАННЫЕ» и заголовками v4, а не метками <lineage>.
-          const v4 = promptsVersion() === "v4";
-          add(!/<<<[A-Z_]+>>>/.test(v4 ? input : input + (captured?.instructions || "")), "все подстановки заполнены");
-          const marks = v4
+          const versioned = promptsVersion() !== "legacy";
+          add(!/<<<[A-Z_]+>>>/.test(versioned ? input : input + (captured?.instructions || "")), "все подстановки заполнены");
+          const marks = versioned
             ? ["ВХОДНЫЕ ДАННЫЕ", "# Существующая цепочка", "# Текстовые блоки"]
             : ["<lineage>", "<target_product>", "<existing_chain>", "<blocks>"];
           add(marks.every((t) => input.includes(t)) && input.includes(fx.request.productName),
-            v4 ? "данные отделены от шаблона (черта и заголовки v4)" : "данные отделены от шаблона метками",
+            versioned ? "данные отделены от шаблона (черта и заголовки шаблона)" : "данные отделены от шаблона метками",
             `промпт ${input.length} симв., инструкция ${(captured?.instructions || "").length} симв.`);
         } else {
           const got = opts.answers

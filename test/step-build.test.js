@@ -301,3 +301,12 @@ test("близкие, но разные вещества не сливаются
   );
   assert.deepEqual(names(e.body.step.outputProducts), ["Оксид этилена"]);
 });
+
+test("неполное обобщение с заполненными списками не запускает построение", async () => {
+  for (const sufficiency of ["partial", "unresolved"]) {
+    const techText = `## Шаг\n- **Из чего производят:** [Сырьё]\n- **Что производят:** [Продукт]\n\n# Примечания\n- **Достаточность данных:** ${sufficiency}`;
+    const result = await build({ productName: "Сырьё", direction: "down", techText });
+    assert.equal(result.status, 422);
+    assert.equal(modelCalls, 0);
+  }
+});
