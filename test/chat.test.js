@@ -901,3 +901,17 @@ test("отмена, план и отчёт — карточки; план без
   assert.match(old, /audit_graph/);
   assert.doesNotMatch(old, /import_chain|propose_plan|undo_actions/);
 });
+
+test("автопилот получает исходное составное поручение вместе с итогом первого действия", async () => {
+  calls = [];
+  replies = [{ content: "Продолжу оставшуюся часть задачи." }];
+  await chat("Автопилот: краткое описание записано.", {
+    mode: "auto",
+    continuation: true,
+    originalTask: "Заполни краткое и технологическое описания, затем построй шаг вверх.",
+  });
+  const input = calls[0].messages.at(-1).content;
+  assert.match(input, /ИСХОДНОЕ ПОРУЧЕНИЕ[\s\S]*технологическое описания[\s\S]*шаг вверх/);
+  assert.match(input, /ИТОГ АВТОПИЛОТА[\s\S]*краткое описание записано/);
+  assert.doesNotMatch(calls[0].messages[0].content, /краткое описание записано/);
+});
