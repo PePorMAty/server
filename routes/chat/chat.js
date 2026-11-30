@@ -7,7 +7,7 @@
 //       умеет клиент (tools.js); без поля — шаг и показ, как в первой версии;
 //       mode?: "info" | "confirm" | "auto" — справка (по умолчанию), действия
 //       с подтверждением или автопилот;
-//       continuation?: true — это итог автопилота, а не слова человека }
+//       continuation?: true, originalTask?: string — исходное поручение для следующего круга }
 //   → поток строк JSON (NDJSON), по событию на строку:
 //     { type: "tool", name, args, summary }      — модель смотрит базу/граф
 //     { type: "proposal", proposal }             — предложение человеку
@@ -182,7 +182,7 @@ async function knowledgeBases() {
  * Возвращает итог (то же, что событие done).
  */
 async function runChat(
-  { message, history, slice, provider, model, signal, kinds = DEFAULT_KINDS, mode: rawMode, continuation = false },
+  { message, history, slice, provider, model, signal, kinds = DEFAULT_KINDS, mode: rawMode, continuation = false, originalTask },
   emit = () => {},
   bases = {},
 ) {
@@ -197,12 +197,18 @@ async function runChat(
   const traceId = randomUUID();
   let webSources = [];
 
-  const pre = await prefetchContext(slice, message, { runTool, ctx });
+  const task = mode === "auto" && continuation && typeof originalTask === "string"
+    ? originalTask.trim().slice(0, MAX_MESSAGE)
+    : "";
+  const pre = await prefetchContext(slice, task || message, { runTool, ctx });
   const data = JSON.stringify({ graph: graphContextText(slice), reference: pre.facts });
+  const request = task
+    ? `ИСХОДНОЕ ПОРУЧЕНИЕ ПОЛЬЗОВАТЕЛЯ\n${task}\n\nИТОГ АВТОПИЛОТА\n${message}`
+    : `ЗАПРОС ПОЛЬЗОВАТЕЛЯ\n${message}`;
   const messages = [
     { role: "system", content: chatSystemPrompt(kinds, { mode }) },
     ...history,
-    { role: "user", content: `СПРАВОЧНЫЕ ДАННЫЕ (JSON)\n${data}\n\nЗАПРОС ПОЛЬЗОВАТЕЛЯ\n${message}` },
+    { role: "user", content: `СПРАВОЧНЫЕ ДАННЫЕ (JSON)\n${data}\n\n${request}` },
   ];
   let corrected = null;
   // Следующий круг — с обязательным вызовом этого действия (после поправки).
@@ -340,7 +346,7 @@ router.post("/gpt/chat", async (req, res) => {
       console.warn("[chat] knowledge base unavailable");
       return {};
     });
-    await runChat({ message, history, slice, provider, model, kinds, mode, continuation, signal: controller.signal }, emit, bases);
+    await runChat({ message, history, slice, provider, model, kinds, mode, continuation, originalTask: req.body?.originalTask, signal: controller.signal }, emit, bases);
   } catch (e) {
     if (!controller.signal.aborted) {
       if (isProviderLimitError(e)) {
