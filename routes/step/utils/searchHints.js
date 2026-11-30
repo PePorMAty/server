@@ -30,8 +30,17 @@ const isLocal = (s) => s?.origin === "local" || String(s?.url || "").startsWith(
 
 /** Продукт поиска из первой строки описания: «search_product: Нейлон 6,6». */
 function searchProductOf(source) {
-  const m = /^\s*search_product:\s*(.+)$/im.exec(String(source?.technology_description || ""));
+  const m = /^[ \t]*search_product:[ \t]*([^\r\n]+)/i.exec(String(source?.technology_description || ""));
   return m ? m[1].trim() : "";
+}
+
+function searchProductsOf(source) {
+  const description = searchProductOf(source);
+  const hints = Array.isArray(source?.inputs_outputs_hint) ? source.inputs_outputs_hint : [];
+  const stages = hints.flatMap((line) =>
+    Array.from(String(line).matchAll(/(?:^|\|)\s*search_product=([^|\r\n]+)/gi), ([, name]) => name.trim()),
+  );
+  return [description, ...stages].filter(Boolean);
 }
 
 /**
@@ -89,4 +98,4 @@ function withSearchHints(picked, blocks) {
   });
 }
 
-module.exports = { withSearchHints, hintsText, fullLine, searchProductOf };
+module.exports = { withSearchHints, hintsText, fullLine, searchProductOf, searchProductsOf };
