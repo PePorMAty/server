@@ -23,8 +23,9 @@ const {
 const { withoutProspective } = require("../local-sources/utils/prospective");
 const localStore = require("../local-sources/utils/store");
 const { skippedIntermediates, levelFollowUp, acceptFollowUp, mainStep, isStream } = require("./utils/levelSkip");
+const { sufficiencyOf } = require("./utils/aggregateSufficiency");
 const { splitProductList } = require("./utils/productList");
-const { withSearchHints } = require("./utils/searchHints");
+const { withSearchHints, searchProductsOf } = require("./utils/searchHints");
 const { promptsVersion: activePromptsVersion } = require("./utils/promptVersion");
 const { outputProblem, outputFollowUp, acceptOutputFollowUp } = require("./utils/outputCheck");
 
@@ -140,15 +141,6 @@ function withoutEcho(markdown) {
   return echo > 0 ? text.slice(0, notes + echo).trimEnd() : text;
 }
 
-/**
- * «Достаточность данных» из примечаний обобщения v4: complete / partial /
- * unresolved; у прежних промптов строки нет — null.
- */
-function sufficiencyOf(markdown) {
-  const m = /Достаточность данных:?\**:?\s*\**\s*(complete|partial|unresolved)/i.exec(String(markdown || ""));
-  return m ? m[1].toLowerCase() : null;
-}
-
 router.post("/gpt/step/aggregate", async (req, res) => {
   const t0 = Date.now();
 
@@ -200,12 +192,22 @@ router.post("/gpt/step/aggregate", async (req, res) => {
     sources,
     10,
   );
+  const version = activePromptsVersion();
+  const searchProducts = version === "v5" ? picked.flatMap(searchProductsOf) : [];
+  const normalize = (name) => name.normalize("NFC").toLowerCase().replace(/\s+/g, " ");
+  if (searchProducts.some((name) => normalize(name) !== normalize(productName))) {
+    return res.status(422).json({
+      success: false,
+      sufficiency: "unresolved",
+      error: "Источники относятся к другому продукту. Найдите источники для выбранного узла и повторите обобщение.",
+    });
+  }
   const mid = await intermediatesOf(picked);
   const clipped = withIntermediates(picked, rawBlocks, mid).map((b) => clip(b, maxBlockChars));
-  // Промпты v4 — со строками стадий и цитатами поиска (utils/searchHints.js);
+  // Промпты v4/v5 — со строками стадий и цитатами поиска (utils/searchHints.js);
   // прежние их не ждут. STEP_SEARCH_HINTS=off в .env — блок без строк, как до
   // 2026-11-17: сравнить на боевом сервере без выкладки.
-  const hints = activePromptsVersion() === "v4" && process.env.STEP_SEARCH_HINTS !== "off";
+  const hints = version !== "legacy" && process.env.STEP_SEARCH_HINTS !== "off";
   const blocks = (hints ? withSearchHints(picked, clipped) : clipped).filter(Boolean);
 
   if (blocks.length < 1) {
@@ -232,6 +234,7 @@ router.post("/gpt/step/aggregate", async (req, res) => {
     const { SYSTEM: effectiveSystem, USER_PROMPT: effectiveUser, version: promptsVersion } =
       buildStepAggregatePrompts({
         productName,
+        sourceCurrentProduct: searchProducts.length ? productName : undefined,
         existingChain,
         blocks,
         ancestorProducts,
@@ -376,7 +379,7 @@ router.post("/gpt/step/aggregate", async (req, res) => {
       ...(levelCheck ? { levelCheck } : {}),
       // Необязательное: был ли дозапрос о выходе-не-продукте и что дал.
       ...(outputCheck ? { outputCheck } : {}),
-      // Необязательное: версия промптов (v4 / legacy, STEP_PROMPTS) и
+      // Необязательное: версия промптов (v5 / v4 / legacy, STEP_PROMPTS) и
       // «Достаточность данных» из примечаний v4 — complete / partial /
       // unresolved (partial: «не использовать как полный шаг до проверки»).
       promptsVersion,

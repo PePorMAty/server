@@ -86,8 +86,8 @@ test("v4: поиск источников — параметры строкам�
     assert.match(brief, /Адрес страницы и продукт поиска в строках не пиши/);
   }));
 
-test("по умолчанию и при STEP_PROMPTS=legacy — прежние промпты целиком", () =>
-  withVersion(undefined, () => {
+test("STEP_PROMPTS=legacy — прежние промпты целиком", () =>
+  withVersion("legacy", () => {
     const p = prompts.buildStepAggregatePrompts({ productName: "Фенол", existingChain: [], blocks: ["Блок"], direction: "down" });
     assert.equal(p.version, "legacy");
     assert.doesNotMatch(p.SYSTEM, /единый контракт шага/);
@@ -140,3 +140,33 @@ test("GET /gpt/step/sources/prompt — промпт поиска действу�
   assert.doesNotMatch(legacy.prompt, /Параметры сервера/);
   assert.match(legacy.prompt, /Фенол/);
 });
+
+test("v5 по умолчанию: четыре промпта и совпадающие параметры выбранного продукта", () =>
+  withVersion(undefined, () => {
+    for (const direction of ["up", "down"]) {
+      const search = direction === "up" ? prompts.buildStepSourcesPromptUp : prompts.buildStepSourcesPromptDown;
+      assert.match(search("Фенол", 4), /^Параметры сервера:\nEXPAND_PRODUCT: Фенол\nПРОДУКТ: Фенол\nN: 4/);
+      assert.match(prompts.stepSearchBrief("Фенол", direction, 4), /нетоварные побочные продукты/);
+      const result = prompts.buildStepAggregatePrompts({
+        direction, productName: "Фенол", sourceCurrentProduct: "Фенол", existingChain: [],
+        ancestorProducts: ["Кумол"], blocks: ["Подтверждённый блок"],
+      });
+      assert.equal(result.version, "v5");
+      assert.match(result.SYSTEM, /Достаточность альтернативы/);
+      assert.match(result.USER_PROMPT, /# Поисковый продукт Sources[^\n]*\n\nФенол/);
+      assert.match(result.USER_PROMPT, /Подтверждённый блок/);
+      assert.doesNotMatch(result.USER_PROMPT, /<<<[A-Z_]+>>>/);
+    }
+  }));
+
+test("v5: источник для другого узла отклоняется до вызова модели", () =>
+  withVersion("v5", async () => {
+    for (const source of [
+      { technology_description: "search_product: Кумол\nОписание." },
+      { technology_description: "Описание.", inputs_outputs_hint: ["Маршрут R1 | Стадия S1 | search_product=Кумол | Входы: [A]"] },
+    ]) {
+      const result = await aggregate({ productName: "Фенол", sources: [source] });
+      assert.equal(result.sufficiency, "unresolved");
+      assert.equal(captured, null);
+    }
+  }));
