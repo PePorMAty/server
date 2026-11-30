@@ -3,8 +3,7 @@
 // Инструменты модели в чате (этап 4 PG-MIGRATION.md).
 //
 // Чтение — без модели и бесплатно: карточка знаний о продукте (этап 3б),
-// поиск по тексту разделов ИТС (3а), узел открытого графа (срез клиента),
-// готовый расчёт материального баланса из базы.
+// поиск по тексту разделов ИТС (3а), узел открытого графа (срез клиента).
 //
 // Предложения — ничего не делают на сервере: возвращаются клиенту карточками,
 // а меняет граф человек своей кнопкой. Каждое ведёт в то, что на сайте уже
@@ -16,7 +15,7 @@
 //
 // Режим чата (4.4): «с подтверждением» — карточки с кнопкой; «автопилот» —
 // сайт выполняет вызванное сам и присылает итог следующим сообщением.
-// Инструменты те же: режим знает промпт и клиент.
+// В справочном режиме доступны только инструменты чтения.
 //
 // Клиент присылает, какие карточки умеет показывать (proposals в запросе);
 // модель видит только эти инструменты. Клиент первой версии чата знает шаг
@@ -27,7 +26,10 @@
 
 const crypto = require("crypto");
 const { sourcesStoreKind } = require("../../db/sourcesDb");
-const { findProducts, findTransformations, findAlternatives, findNode, graphNode } = require("./graphSlice");
+const { isProviderLimitError } = require("../../services/providerBudget");
+const { findProducts, findTransformations, findAlternatives, findNode } = require("./graphSlice");
+const { openGraphNode } = require("./context");
+const { TOPICS, REGIONS, CURRENCIES } = require("./webLookup");
 
 const DIRECTION = { up: "вверх — из чего его делают", down: "вниз — что из него делают" };
 
@@ -49,6 +51,9 @@ const PROPOSAL_TOOLS = {
   fill_card: "fillcard",
   bookmark_nodes: "bookmark",
   undo_layout: "unlayout",
+  undo_actions: "undo",
+  propose_plan: "plan",
+  make_report: "report",
 };
 
 /** Узлов в одном действии над многими (выделенными) узлами. */
@@ -59,6 +64,10 @@ const MAX_CHECKS = 5;
 const PROPOSAL_KINDS = Object.values(PROPOSAL_TOOLS);
 /** Что умеет клиент, не приславший proposals (первая версия чата). */
 const DEFAULT_KINDS = ["step", "show"];
+const INFO_TOOLS = new Set([
+  "audit_graph", "chain_balance", "compare_routes", "gisp_check", "find_route",
+  "product_card", "search_sources", "graph_node", "search_web",
+]);
 
 /** Виды карточек из запроса клиента: знакомые серверу, без повторов. */
 function readKinds(raw) {
@@ -74,8 +83,48 @@ const fn = (name, description, properties, required) => ({
 
 const TOOLS = [
   fn(
+    "audit_graph",
+    "Проверить открытый граф целиком (без модели, бесплатно): продукты без описания и без кодов, преобразования без баланса или с «частичным», шаги без сырья или продуктов, дубли продуктов под разными названиями, концы цепочек, непринятые альтернативы.",
+    {},
+    [],
+  ),
+  fn(
+    "chain_balance",
+    "Сквозной материальный баланс по цепочке открытого графа (без модели): сколько сырья нужно на 1 т продукта — по последним расчётам баланса шагов цепочки. Где расчёта нет — скажет, какой баланс посчитать.",
+    {
+      product: { type: "string", description: "Продукт на графе — на 1 т его" },
+      raw: { type: "string", description: "Необязательно: сырьё, о котором спросили" },
+    },
+    ["product"],
+  ),
+  fn(
+    "compare_routes",
+    "Способы получения (up) или переработки (down) продукта для сравнения: преобразования открытого графа с балансом, альтернативы (фиолетовые) с описанием, разделы ИТС.",
+    {
+      product: { type: "string", description: "Продукт" },
+      direction: { type: "string", enum: ["up", "down"] },
+    },
+    ["product", "direction"],
+  ),
+  fn(
+    "gisp_check",
+    "Проверить продукты по реестру российской промышленной продукции (ГИСП, без модели): что производится в России, сколько производителей и регионов, чего в реестре нет. Без списка — выделенные на графе, а нет их — все продукты графа.",
+    { products: { type: "array", items: { type: "string" }, description: "Необязательно: названия продуктов" } },
+    [],
+  ),
+  fn(
+    "find_route",
+    "Как получить продукт to (из сырья from): поиск вверх по шагам открытого графа и разделам ИТС. Возвращает найденные пути и уровни.",
+    {
+      to: { type: "string", description: "Что получить" },
+      from: { type: "string", description: "Необязательно: из какого сырья" },
+      depth: { type: "integer", description: "Необязательно: сколько шагов вверх искать (1–6, обычно 4)" },
+    },
+    ["to"],
+  ),
+  fn(
     "product_card",
-    "Что база сервера знает о продукте: названия и синонимы, CAS, коды ОКПД2/ТН ВЭД, разделы ИТС (где получают и где он сырьё) со стадиями процессов, преобразования из разделов и графов библиотеки, готовые расчёты материального баланса, графы, где он есть.",
+    "Что база сервера знает о продукте: названия и синонимы, CAS, коды ОКПД2/ТН ВЭД, разделы ИТС (где получают и где он сырьё) со стадиями процессов.",
     { name: { type: "string", description: "Название продукта, как в графе или общепринятое" } },
     ["name"],
   ),
@@ -115,10 +164,15 @@ const TOOLS = [
     ["names"],
   ),
   fn(
-    "balance_calc",
-    "Готовый расчёт материального баланса из базы сервера по номеру (номера — в product_card, поле balances): сырьё, продукты с массами на базис, итог «вход — выход», источники.",
-    { id: { type: "integer", description: "Номер расчёта, например 12 из «№12 …»" } },
-    ["id"],
+    "search_web",
+    "Публичные источники для продукта открытого графа: цена, свойства, применение, поставщики, безопасность или обзор. Используй по запросу пользователя, если нужны текущие сведения или их нет в графе и ИТС.",
+    {
+      nodeId: { type: "string", description: "ID продукта с открытого графа из справочных данных" },
+      topic: { type: "string", enum: TOPICS },
+      region: { type: "string", enum: REGIONS },
+      currency: { type: "string", enum: CURRENCIES },
+    },
+    ["nodeId", "topic"],
   ),
   fn(
     "propose_codes",
@@ -198,6 +252,28 @@ const TOOLS = [
     [],
   ),
   fn(
+    "undo_actions",
+    "Отменить действия своих прошлых ответов: граф вернётся, каким был до них («отмени», «верни как было», «отмени, что ты сделал»). Раскладку возвращает undo_layout.",
+    { why: { type: "string", description: "Коротко — что отменяем" } },
+    [],
+  ),
+  fn(
+    "propose_plan",
+    "План большой задачи — до её выполнения: цепочка на несколько шагов, «от X до Y», массовые действия дороже ~20 запросов. Человек увидит пункты и цену и нажмёт «Выполнить план»; тогда придёт сообщение «Выполняй план…». В ответе с планом других действий не вызывай.",
+    {
+      title: { type: "string", description: "Название задачи" },
+      steps: { type: "array", items: { type: "string" }, description: "Пункты плана по порядку — каждый одно действие" },
+      requests: { type: "integer", description: "Примерно запросов к модели на весь план" },
+    },
+    ["title", "steps"],
+  ),
+  fn(
+    "make_report",
+    "Отчёт: твой ответ — отчёт в markdown (цепочка, балансы, источники, коды, ГИСП), человек скачает его файлом. Сначала собери данные инструментами, напиши отчёт в этом ответе и вызови make_report с названием.",
+    { title: { type: "string", description: "Название отчёта" } },
+    ["title"],
+  ),
+  fn(
     "undo_layout",
     "Вернуть расположение узлов, какое было до последней раскладки («верни как было», «раскладка не нравится»).",
     {},
@@ -261,8 +337,14 @@ const TOOLS = [
   ),
 ];
 
-/** Инструменты для клиента, который умеет карточки kinds. */
-const toolsFor = (kinds) => TOOLS.filter((t) => !PROPOSAL_TOOLS[t.function.name] || kinds.includes(PROPOSAL_TOOLS[t.function.name]));
+function canRunTool(name, kinds, mode) {
+  if (mode === "info") return INFO_TOOLS.has(name);
+  return name !== "search_web" && (!Object.hasOwn(PROPOSAL_TOOLS, name) || kinds.includes(PROPOSAL_TOOLS[name]));
+}
+
+function toolsFor(kinds, mode) {
+  return TOOLS.filter(({ function: { name } }) => canRunTool(name, kinds, mode));
+}
 
 /** Карточка знаний — коротко, для модели. */
 function briefCard(c, onGraph) {
@@ -281,32 +363,7 @@ function briefCard(c, onGraph) {
       ...(t.multi ? { note: "раздел о нескольких производствах" } : { inputs: t.inputs, outputs: t.outputs }),
       stages: t.stages.slice(0, 3),
     })),
-    fromGraphs: c.transformations.fromGraphs.slice(0, 8).map((t) => ({
-      direction: t.direction,
-      transformation: t.label,
-      inputs: t.inputs,
-      outputs: t.outputs,
-      graphs: t.graphs.length,
-    })),
-    balances: c.balances.slice(0, 5).map((b) => `№${b.id} ${b.title} (${b.status})`),
-    graphs: c.graphs.slice(0, 8).map((g) => g.name),
-    counts: c.counts,
-  };
-}
-
-/** Расчёт баланса — коротко, для модели. */
-function briefBalance(b) {
-  return {
-    id: b.id,
-    title: b.title,
-    transformation: b.transformation,
-    inputs: b.inputs,
-    targets: b.targets,
-    basis: b.basisText || null,
-    status: b.statusLabel || b.status,
-    products: (b.products ?? []).slice(0, 12).map((p) => `${p.name || p.ref}: ${p.massText || "нет данных"}`),
-    totals: b.totals ?? null,
-    sources: (b.sources ?? []).slice(0, 5).map((s) => s.title || s.url),
+    counts: { sectionsUp: c.counts.sectionsUp, sectionsDown: c.counts.sectionsDown },
   };
 }
 
@@ -325,6 +382,21 @@ function knownText(v, depth = 0) {
   return lines.join("\n").slice(0, 3000);
 }
 
+/**
+ * Есть ли у продукта коды: сохранённые моделью или ОКПД2 из ГИСП. null —
+ * не проверить (нет ни того, ни другого источника).
+ */
+function codesOf() {
+  try {
+    const { savedCodes } = require("../industry/utils/modelCodes");
+    const { lookupProduct, status } = require("../industry/utils/store");
+    const gisp = status().ready;
+    return (name) => !!savedCodes(name) || (gisp && !!lookupProduct(name).okpd2);
+  } catch {
+    return null;
+  }
+}
+
 /** Отказ предложения: модель узнаёт почему и может поправиться. */
 const refuse = (error, summary) => ({ result: { ok: false, error }, summary });
 
@@ -341,26 +413,41 @@ const NOTE = {
   auto: "Принято: после твоего ответа это выполнится само, без человека и без окон, а итог ты получишь следующим сообщением. Человеку напиши коротко, что делаешь («Ищу альтернативы тримеров пропилена»), — без слов о сайте, итоге и сообщениях. Не пиши, что человек сделает сам или что ты не можешь.",
 };
 const noteFor = (ctx) => NOTE[ctx.mode === "auto" ? "auto" : "confirm"];
-const shown = (summary, proposal, ctx) => ({ result: { ok: true, note: noteFor(ctx) }, summary, proposal });
+// План и отчёт сами не выполняются ни в каком режиме: план ждёт кнопки
+// человека, отчёт — это сам ответ.
+const PLAN_NOTE = "Показано человеку: он посмотрит план и нажмёт «Выполнить план» — тогда придёт сообщение «Выполняй план…». Сейчас ничего больше не вызывай; коротко скажи, что предлагаешь.";
+const REPORT_NOTE = "Человек сможет скачать этот ответ отчётом. Напиши сам отчёт в этом ответе: заголовки, списки, таблицы markdown, источники.";
+const shown = (summary, proposal, ctx) => ({
+  result: { ok: true, note: proposal?.kind === "delete" || proposal?.kind === "merge" ? NOTE.confirm : noteFor(ctx) },
+  summary,
+  proposal,
+});
 
 /**
  * Выполнить вызов инструмента.
- * @param ctx { slice, kinds?, conn?, pool? } — срез графа, карточки клиента
+ * @param ctx { slice, kinds?, conn?, mode? } — срез графа, карточки клиента
  *   (readKinds) и базы (conn — только с SOURCES_STORE=pg)
  * @returns { result: объект для модели, summary: строка для человека, proposal? }
  */
 async function runTool(name, args, ctx) {
+  if (!canRunTool(name, ctx.kinds ?? DEFAULT_KINDS, ctx.mode)) {
+    return { result: { error: `Нет инструмента ${name}` }, summary: `нет инструмента ${name}` };
+  }
   const a = args && typeof args === "object" ? args : {};
   const str = (v, max = 300) => String(v ?? "").trim().slice(0, max);
-  const kind = PROPOSAL_TOOLS[name];
-  if (kind && !(ctx.kinds ?? DEFAULT_KINDS).includes(kind)) {
-    return { result: { error: `Нет инструмента ${name}` }, summary: `нет инструмента ${name}` };
+  if (name === "search_web") {
+    if (ctx.webLookupUsed) return refuse("Допустим один поиск в интернете на сообщение.", "лимит поиска в интернете");
+    ctx.webLookupUsed = true;
+    const { lookup } = require("./webLookup");
+    const { nodeId, topic, region, currency } = a;
+    const { requests, ...result } = await lookup({ nodeId, topic, region, currency }, ctx);
+    return { requests, result, summary: result.error ? "поиск в интернете — сведений нет" : `поиск в интернете: источников ${result.sources.length}` };
   }
   const why = str(a.why, 500);
 
   if (name === "graph_node") {
     const product = str(a.name);
-    const node = graphNode(ctx.slice, product);
+    const node = openGraphNode(ctx.slice, product);
     return {
       result: node,
       summary: node.found ? `«${product}» на графе` : `«${product}» — на графе нет`,
@@ -572,6 +659,86 @@ async function runTool(name, args, ctx) {
     return shown(`предложено удалить: ${nodes.map((x) => `«${x.label}»`).join(", ")}`, { kind: "delete", nodes, why }, ctx);
   }
 
+  if (name === "audit_graph") {
+    const { auditGraph } = require("./analysis");
+    const r = auditGraph(ctx.slice, { codesOf: codesOf() });
+    const c = r.counts;
+    return {
+      result: r,
+      summary: `проверка графа: без описания ${c.withoutDescription}, без баланса ${c.withoutBalance}, дублей ${c.duplicateGroups}`,
+    };
+  }
+
+  if (name === "chain_balance") {
+    const { chainBalance } = require("./analysis");
+    const r = chainBalance(ctx.slice, str(a.product), str(a.raw));
+    return {
+      result: r,
+      summary: r.error ? `сквозной баланс — ${r.error}` : `сквозной баланс «${r.product}»: сырья ${r.rawMaterials.length}, не разложено ${r.unresolved.length}`,
+    };
+  }
+
+  if (name === "compare_routes") {
+    const { compareRoutes } = require("./analysis");
+    const product = str(a.product);
+    const direction = a.direction === "down" ? "down" : "up";
+    let card = null;
+    if (sourcesStoreKind() === "pg" && ctx.conn) {
+      card = await readPublicCard(ctx.conn, product).catch(() => null);
+    }
+    const r = compareRoutes(ctx.slice, product, direction, card);
+    return { result: r, summary: `сравнение способов «${r.product}»: ${r.total}` };
+  }
+
+  if (name === "gisp_check") {
+    const { gispCheck } = require("./analysis");
+    let names = (Array.isArray(a.products) ? a.products : []).map((x) => str(x)).filter(Boolean);
+    if (!names.length) names = (ctx.slice.selection?.length > 1 ? ctx.slice.selection.filter((x) => x.kind === "product") : ctx.slice.products).map((p) => p.label);
+    names = [...new Set(names)].slice(0, 200);
+    const r = gispCheck(names);
+    return {
+      result: r,
+      summary: r.ready ? `ГИСП: в реестре ${r.found.length} из ${r.checked}` : "ГИСП — база не подключена",
+    };
+  }
+
+  if (name === "find_route") {
+    const { findRoute } = require("./analysis");
+    const to = str(a.to);
+    const from = str(a.from);
+    const depth = Math.min(6, Math.max(1, Number(a.depth) || 4));
+    const cardOf =
+      sourcesStoreKind() === "pg" && ctx.conn
+        ? (n) => readPublicCard(ctx.conn, n).catch(() => null)
+        : null;
+    const r = await findRoute(ctx.slice, to, from, { cardOf, depth });
+    return {
+      result: cardOf ? r : { ...r, note: "база знаний недоступна — искал только по открытому графу" },
+      summary: `маршрут к «${to}»${from ? ` от «${from}»: ${r.found ? `путей ${r.paths.length}` : "не найден"}` : `: уровней ${r.levels.length}`}`,
+    };
+  }
+
+  if (name === "undo_actions") {
+    return shown("предложено отменить действия прошлого ответа", { kind: "undo", why }, ctx);
+  }
+
+  if (name === "propose_plan") {
+    const title = str(a.title, 200);
+    const steps = (Array.isArray(a.steps) ? a.steps : []).map((x) => str(x, 300)).filter(Boolean).slice(0, 20);
+    if (!title || !steps.length) return refuse("Нужны название и пункты плана.", "план — пусто");
+    const requests = Number.isFinite(Number(a.requests)) && Number(a.requests) > 0 ? Math.round(Number(a.requests)) : undefined;
+    return {
+      result: { ok: true, note: PLAN_NOTE },
+      summary: `предложен план «${title}»: ${steps.length} пунктов`,
+      proposal: { kind: "plan", title, steps, ...(requests ? { requests } : {}) },
+    };
+  }
+
+  if (name === "make_report") {
+    const title = str(a.title, 200) || "Отчёт";
+    return { result: { ok: true, note: REPORT_NOTE }, summary: `отчёт «${title}»`, proposal: { kind: "report", title } };
+  }
+
   if (name === "undo_layout") {
     return shown("предложено вернуть прежнюю раскладку", { kind: "unlayout" }, ctx);
   }
@@ -581,6 +748,7 @@ async function runTool(name, args, ctx) {
   }
 
   if (name === "check_steps") {
+    if (ctx.stepCheckUsed) return refuse("Допустима одна проверка шагов на сообщение.", "лимит проверок шагов");
     const wanted = (Array.isArray(a.transformations) ? a.transformations : []).map((n) => str(n)).filter(Boolean);
     const steps = [];
     for (const n of wanted) {
@@ -588,6 +756,7 @@ async function runTool(name, args, ctx) {
       if (t && !steps.some((x) => x.id === t.id)) steps.push(t);
     }
     if (!steps.length) return { result: { error: "Таких преобразований на графе нет — названия есть в справке и graph_node." }, summary: "проверка шагов — не нашлось" };
+    ctx.stepCheckUsed = true;
     const { readCheckBody } = require("../step/utils/stepCheck");
     const { checkStep } = require("../step/check");
     const batch = steps.slice(0, MAX_CHECKS);
@@ -603,7 +772,12 @@ async function runTool(name, args, ctx) {
             ? { transformation: t.label, verdict: result.verdict, summary: result.summary, renames: result.renames, rename_transformation: result.transformation?.name }
             : { transformation: t.label, verdict: "error", summary: "модель ответила не по схеме" };
         } catch (e) {
-          return { transformation: t.label, verdict: "error", summary: e.message };
+          if (ctx.signal?.aborted) throw e;
+          return {
+            transformation: t.label,
+            verdict: "error",
+            summary: isProviderLimitError(e) ? e.message : "Проверка временно недоступна.",
+          };
         }
       }),
     );
@@ -660,14 +834,6 @@ async function runTool(name, args, ctx) {
     }, ctx);
   }
 
-  if (name === "balance_calc") {
-    const id = Number(a.id);
-    if (!Number.isInteger(id) || id <= 0) return { result: { error: "Нужен номер расчёта — целое число." }, summary: "расчёт баланса — без номера" };
-    const b = await require("../material-balance/utils/store").get(id);
-    if (!b) return { result: { error: `Расчёта №${id} в базе нет.` }, summary: `расчёт баланса №${id} — нет` };
-    return { result: briefBalance(b), summary: `расчёт баланса №${id}: ${b.title}` };
-  }
-
   if (name === "product_card" || name === "search_sources") {
     if (sourcesStoreKind() !== "pg" || !ctx.conn) {
       return { result: { error: "База знаний недоступна (нужна база источников в PostgreSQL)." }, summary: "база знаний недоступна" };
@@ -676,12 +842,12 @@ async function runTool(name, args, ctx) {
 
   if (name === "product_card") {
     const product = str(a.name);
-    const card = await require("../knowledge/product").productCard(ctx.conn, product, { pool: ctx.pool });
+    const card = await readPublicCard(ctx.conn, product);
     if (!card) return { result: { error: "В названии нет слов, по которым искать." }, summary: `карточка «${product}» — пусто` };
     const n = card.counts;
     return {
       result: briefCard(card, findProducts(ctx.slice, product).length > 0),
-      summary: `карточка «${product}»: разделов ${n.sectionsUp + n.sectionsDown}, графов ${n.graphs}, расчётов ${n.balances}`,
+      summary: `карточка «${product}»: разделов ${n.sectionsUp + n.sectionsDown}`,
     };
   }
 
@@ -709,4 +875,8 @@ async function runTool(name, args, ctx) {
   return { result: { error: `Нет инструмента ${name}` }, summary: `нет инструмента ${name}` };
 }
 
-module.exports = { TOOLS, toolsFor, runTool, briefCard, briefBalance, readKinds, PROPOSAL_KINDS, PROPOSAL_TOOLS, DEFAULT_KINDS };
+function readPublicCard(conn, product) {
+  return require("../knowledge/product").productCard(conn, product, { includeBalances: false });
+}
+
+module.exports = { TOOLS, toolsFor, runTool, briefCard, readKinds, PROPOSAL_KINDS, PROPOSAL_TOOLS, DEFAULT_KINDS };

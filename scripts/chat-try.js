@@ -61,7 +61,7 @@ const { sourcesStoreKind, sourcesPool } = require("../db/sourcesDb");
     const t0 = Date.now();
     const done = await runChat(
       // Все карточки, как у клиента последней версии.
-      { message: question, history: [], slice: readGraphSlice(graph), provider: "qwen", model, kinds: PROPOSAL_KINDS },
+      { message: question, history: [], slice: readGraphSlice(graph), provider: "qwen", model, kinds: PROPOSAL_KINDS, mode: "confirm" },
       (e) => {
         if (e.type === "tool") console.log(`  … ${e.summary}`);
         if (e.type === "proposal") {

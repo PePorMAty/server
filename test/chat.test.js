@@ -39,7 +39,7 @@ require.cache[utilsPath].exports = {
           })),
         }
       : { role: "assistant", content: r.content };
-    if (r.fail) throw new Error(r.fail);
+    if (r.fail) throw r.fail instanceof Error ? r.fail : new Error(r.fail);
     return { message, finishReason: r.finish ?? (r.calls ? "tool_calls" : "stop"), usage: { total_tokens: 100 }, model: "test-model" };
   },
 };
@@ -48,7 +48,7 @@ const router = require("../routes/chat/chat");
 const { runChat, MAX_ROUNDS, claimedAction, claimedTool } = router;
 const { readGraphSlice } = require("../routes/chat/graphSlice");
 const { readKinds, runTool, PROPOSAL_KINDS } = require("../routes/chat/tools");
-const { chatSystemPrompt } = require("../routes/chat/prompt");
+const { chatSystemPrompt, graphContextText } = require("../routes/chat/prompt");
 const { addDoc, addSection, backends } = require("./helpers/sources");
 
 const slice = readGraphSlice({
@@ -64,22 +64,23 @@ const slice = readGraphSlice({
 
 async function chat(message, extra = {}) {
   const events = [];
-  const done = await runChat({ message, history: [], slice, ...extra }, (e) => events.push(e));
+  const done = await runChat({ message, history: [], slice, mode: "confirm", ...extra }, (e) => events.push(e));
   return { done, events };
 }
 
-test("промпт: правила, продукты открытого графа и выбранный узел", () => {
-  const p = chatSystemPrompt(slice);
+test("промпт: правила и справочные данные открытого графа", () => {
+  const p = chatSystemPrompt(undefined, { mode: "confirm" });
   assert.match(p, /никогда не пиши, что показал/i);
   assert.match(p, /РЕЖИМ С ПОДТВЕРЖДЕНИЕМ/);
-  assert.match(chatSystemPrompt(slice, ["step", "show"], { mode: "auto" }), /РЕЖИМ АВТОПИЛОТА/);
-  assert.match(p, /Продукты на графе: Фенол; Изопропилбензол \(кумол\); Ацетон\./);
-  assert.match(p, /ВЫБРАННЫЙ УЗЕЛ[\s\S]*ароматический спирт/);
+  assert.match(chatSystemPrompt(undefined, { mode: "auto" }), /РЕЖИМ АВТОПИЛОТА/);
+  const data = graphContextText(slice);
+  assert.match(data, /Продукты на графе: Фенол; Изопропилбензол \(кумол\); Ацетон\./);
+  assert.match(data, /ВЫБРАННЫЙ УЗЕЛ[\s\S]*ароматический спирт/);
   // Одинокий узел без описания: контекста нет, но название модель знает.
-  const lone = chatSystemPrompt(readGraphSlice({ products: [{ id: "x", label: "Бензол" }], selectedLabel: "Бензол" }));
+  const lone = graphContextText(readGraphSlice({ products: [{ id: "x", label: "Бензол" }], selectedLabel: "Бензол" }));
   assert.match(lone, /ВЫБРАННЫЙ УЗЕЛ[^\n]*\n«Бензол» \(описания и соседей на графе нет\)/);
   // Без выбора — без раздела о выбранном узле.
-  assert.doesNotMatch(chatSystemPrompt(readGraphSlice({ products: [] })), /ВЫБРАННЫЙ УЗЕЛ/);
+  assert.doesNotMatch(graphContextText(readGraphSlice({ products: [] })), /ВЫБРАННЫЙ УЗЕЛ/);
 });
 
 test("инструменты графа и предложение шага: узел по синониму, предложение — клиенту", async () => {
@@ -94,7 +95,7 @@ test("инструменты графа и предложение шага: уз
   assert.deepEqual(done.proposals, [{ kind: "step", nodeId: "n2", label: "Изопропилбензол (кумол)", direction: "up", why: "из чего его делают" }]);
   // Справка: «кумол» — синоним в скобках узла графа.
   assert.equal(events[0].summary, "справка: узлы графа — «Изопропилбензол (кумол)»");
-  assert.match(calls[0].messages[0].content, /СПРАВКА[^\n]*\n.*"madeBy"/);
+  assert.match(calls[0].messages.at(-1).content, /СПРАВОЧНЫЕ ДАННЫЕ[^\n]*\n.*"madeBy"/);
   assert.deepEqual(events.slice(1).map((e) => e.type), ["tool", "tool", "proposal", "done"]);
   // Второй круг видит ответы инструментов по их id.
   const toolMsgs = calls[1].messages.filter((m) => m.role === "tool");
@@ -181,8 +182,7 @@ test("справка до ответа: упомянутое преобразо�
   replies = [{ content: "Сейчас." }];
   const events = [];
   await runChat({ message: "рассчитай материальный баланс для фенола - алкилированием фенола олигомерами этилена", history: [], slice: sl }, (e) => events.push(e));
-  const system = calls[0].messages[0].content;
-  assert.match(system, /"transformation":"Алкилирование фенола олигомерами этилена"/);
+  assert.match(calls[0].messages.at(-1).content, /"transformation":"Алкилирование фенола олигомерами этилена"/);
   assert.deepEqual(
     events.filter((e) => e.type === "tool").map((e) => e.summary),
     ["справка: узлы графа — «Алкилфенолы», «Олигомеры этилена», «Фенол»", "справка: преобразования — «Алкилирование фенола олигомерами этилена»"],
@@ -196,7 +196,7 @@ test("справка до ответа: упомянутое преобразо�
   calls = [];
   replies = [{ content: "Привет." }];
   await runChat({ message: "привет", history: [], slice: readGraphSlice({ products: [{ id: "p1", label: "Фенол" }] }) });
-  assert.doesNotMatch(calls[0].messages[0].content, /СПРАВКА/);
+  assert.match(calls[0].messages.at(-1).content, /"reference":\{\}/);
 });
 
 test("«показал» без действия — модель переделывает ответ один раз; итог автопилота не трогаем", async () => {
@@ -285,7 +285,7 @@ test("карточки — по списку клиента: без него ш�
   calls = [];
   replies = [{ content: "Да." }, { content: "Да." }];
   await chat("Привет");
-  assert.ok(toolNames(calls[0]).includes("balance_calc"), "чтение — всегда");
+  assert.ok(toolNames(calls[0]).includes("chain_balance"), "чтение — всегда");
   assert.ok(!toolNames(calls[0]).includes("propose_merge"));
   assert.doesNotMatch(calls[0].messages[0].content, /propose_merge/);
   await chat("Привет", { kinds: PROPOSAL_KINDS });
@@ -367,10 +367,12 @@ test("итог действия для модели — по режиму: в а
   assert.doesNotMatch(auto.result.note, /человек[^.]*сам\b(?! или)/);
   const bm = await runTool("bookmark_nodes", { names: ["Фенол"] }, { slice: graph2, kinds: PROPOSAL_KINDS, mode: "auto" });
   assert.match(bm.result.note, /выполнится само/);
+  const deletion = await runTool("delete_nodes", { names: ["Фенол"] }, { slice: graph2, kinds: PROPOSAL_KINDS, mode: "auto" });
+  assert.match(deletion.result.note, /карточку с кнопкой/);
   // Промпт автопилота прямо запрещает «ты построишь сам».
-  assert.match(chatSystemPrompt(graph2, PROPOSAL_KINDS, { mode: "auto" }), /никогда не пиши «ты построишь сам»/);
+  assert.match(chatSystemPrompt(PROPOSAL_KINDS, { mode: "auto" }), /никогда не пиши «ты построишь сам»/i);
   // Вопрос «из чего делают» — ответ словами, а не шаг.
-  assert.match(chatSystemPrompt(graph2, PROPOSAL_KINDS), /ВОПРОС «из чего делают X\?»[^\n]*не просьба строить/);
+  assert.match(chatSystemPrompt(PROPOSAL_KINDS, { mode: "confirm" }), /ВОПРОС «из чего делают X\?»[^\n]*не просьба строить/);
 });
 
 test("graph_node: преобразование с последним расчётом баланса, у продукта — найденные мастером источники", async () => {
@@ -435,9 +437,9 @@ test("«Свои данные» таблицей — строками; выде�
     selection: [{ id: "a", label: "Чай" }, { id: "b", label: "Йогурт" }, { id: "", label: "без id" }],
   });
   assert.equal(g.selection.length, 2);
-  assert.match(chatSystemPrompt(g, PROPOSAL_KINDS), /ВЫДЕЛЕНО НА ГРАФЕ \(2\): «Чай»; «Йогурт»\./);
+  assert.match(graphContextText(g), /ВЫДЕЛЕНО НА ГРАФЕ \(2\): «Чай»; «Йогурт»\./);
   // Один выделенный — это «выбранный узел», отдельного списка нет.
-  assert.doesNotMatch(chatSystemPrompt(readGraphSlice({ selection: [{ id: "a", label: "Чай" }] }), PROPOSAL_KINDS), /ВЫДЕЛЕНО НА ГРАФЕ \(/);
+  assert.doesNotMatch(graphContextText(readGraphSlice({ selection: [{ id: "a", label: "Чай" }] })), /ВЫДЕЛЕНО НА ГРАФЕ \(/);
 });
 
 test("источники в срезе — не больше чем у 80 продуктов", () => {
@@ -488,13 +490,14 @@ test("промпт: последние изменения графа и конц
     ],
     recent: [{ title: "Шаг принят", details: "«Синтез смол» вниз от «Фенол»: новые продукты «Смолы»" }],
   });
-  const p = chatSystemPrompt(sl, PROPOSAL_KINDS, { mode: "auto" });
+  const p = graphContextText(sl);
   assert.match(p, /ПОСЛЕДНИЕ ИЗМЕНЕНИЯ ГРАФА[^\n]*\n- Шаг принят: «Синтез смол» вниз от «Фенол»/);
   assert.match(p, /дальше вниз[^\n]*: Смолы\n/);
   assert.match(p, /дальше вверх[^\n]*: Кумол\n/);
   assert.match(p, /без связей: Автомобиль/);
-  assert.match(p, /не спрашивай «запустить\?»/);
-  assert.match(p, /find_alternatives/);
+  const system = chatSystemPrompt(PROPOSAL_KINDS, { mode: "auto" });
+  assert.match(system, /не спрашивай «запустить\?»/);
+  assert.match(system, /find_alternatives/);
 });
 
 test("check_steps: проверка шага моделью по сырью и продуктам графа, запросы — в счётчик", async () => {
@@ -520,9 +523,12 @@ test("check_steps: проверка шага моделью по сырью и �
 
   // Через цикл чата — запросы проверки видны в итоге.
   calls = [];
-  replies = [{ calls: [["check_steps", { transformations: ["Кумольный способ"] }]] }, { content: "Кумольный способ ошибочен." }];
+  checks = [];
+  const check = ["check_steps", { transformations: ["Кумольный способ"] }];
+  replies = [{ calls: [check, check] }, { content: "Кумольный способ ошибочен." }];
   const { done } = await chat("проверь кумольный способ");
   assert.equal(done.usage.requests, 3);
+  assert.equal(checks.length, 1);
 });
 
 test("переименование и объединение: два разных узла, новое название — не прежнее", async () => {
@@ -539,14 +545,14 @@ test("переименование и объединение: два разны�
 });
 
 for (const backend of backends().filter((b) => b.name === "SQLite")) {
-  describe("готовый расчёт баланса — чтение моделью", () => {
+  describe("сохранённый в общей базе расчёт баланса", () => {
     let close;
     before(async () => {
       close = await backend.open();
     });
     after(() => close());
 
-    test("balance_calc: сырьё, продукты с массами, итог; нет расчёта — ошибка модели", async () => {
+    test("balance_calc недоступен в каждом режиме, даже по действующему номеру", async () => {
       const id = await require("../routes/material-balance/utils/store").save({
         transformation: "Кумольный способ",
         inputs: ["Кумол", "Кислород"],
@@ -566,16 +572,14 @@ for (const backend of backends().filter((b) => b.name === "SQLite")) {
         },
         refs: [],
       });
-      const r = await tool("balance_calc", { id });
-      assert.equal(r.summary, `расчёт баланса №${id}: ${r.result.title}`);
-      assert.deepEqual(r.result.inputs, ["Кумол", "Кислород"]);
-      assert.deepEqual(r.result.products, ["Фенол: 610 кг", "Ацетон: нет данных"]);
-      assert.equal(r.result.basis, "1 т кумола");
-      assert.equal(r.result.status, "Рассчитан");
-      assert.equal(r.result.totals.residual, "0,8 %");
-      assert.deepEqual(r.result.sources, ["ИТС 18—2023 · 3.6"]);
-      assert.match((await tool("balance_calc", { id: id + 100 })).result.error, /нет/);
-      assert.match((await tool("balance_calc", { id: "двенадцать" })).result.error, /номер/);
+      for (const mode of ["info", "auto", "confirm"]) {
+        calls = [];
+        replies = [{ calls: [["balance_calc", { id }]] }, { content: "Расчёт недоступен." }];
+        const { events } = await post({ message: `Расскажи про расчёт №${id}`, mode });
+        assert.equal(events.at(-1).reply, "Расчёт недоступен.");
+        assert.ok(!toolNames(calls[0]).includes("balance_calc"));
+        assert.ok(JSON.parse(calls[1].messages.at(-1).content).error);
+      }
     });
   });
 }
@@ -612,6 +616,99 @@ function post(body) {
   });
 }
 
+test("справочный режим по умолчанию отвергает действия и чтение сохранённых расчётов", async () => {
+  calls = [];
+  replies = [
+    { calls: [["add_product", { name: "Новый продукт" }], ["import_chain", { product: "Фенол" }], ["balance_calc", { id: 1 }], ["graph_node", { name: "Фенол" }]] },
+    { content: "Фенол есть на графе." },
+  ];
+  const result = await post({ message: "Проверь граф", graph: slice, proposals: PROPOSAL_KINDS });
+  assert.deepEqual(result.events.at(-1).proposals, []);
+  assert.ok(toolNames(calls[0]).includes("search_web"));
+  for (const name of ["add_product", "import_chain", "balance_calc"]) assert.ok(!toolNames(calls[0]).includes(name));
+  const outputs = calls[1].messages.filter((m) => m.role === "tool").map((m) => JSON.parse(m.content));
+  assert.ok(outputs.slice(0, 3).every((output) => output.error));
+  assert.ok(outputs[3].found);
+});
+
+test("«confirm» явно включает карточки прежнего клиента", async () => {
+  replies = [{ calls: [["show_nodes", { names: ["Фенол"] }]] }, { content: "Предлагаю показать фенол." }];
+  const result = await post({ message: "Покажи фенол", graph: slice, mode: "confirm" });
+  assert.equal(result.events.at(-1).proposals[0].kind, "show");
+});
+
+test("названия графа и данные справки не попадают в системное сообщение", async () => {
+  const labelled = readGraphSlice({
+    name: "Название из данных",
+    products: [{ id: "n1", label: "Фенол", sources: [{ title: "Название источника из данных" }] }],
+    selectedLabel: "Фенол",
+  });
+  for (const mode of ["info", "auto", "confirm"]) {
+    calls = [];
+    replies = [{ content: "Фенол." }];
+    await chat("Что такое фенол?", { slice: labelled, mode });
+    const messages = calls[0].messages;
+    assert.doesNotMatch(messages[0].content, /Название из данных|"madeBy"/);
+    assert.match(messages.at(-1).content, /Название из данных/);
+    assert.match(messages.at(-1).content, /"madeBy"/);
+  }
+});
+
+test("справочный режим ограничивает количество вызовов и кругов", async () => {
+  calls = [];
+  replies = Array.from({ length: MAX_ROUNDS + 3 }, () => ({
+    calls: Array.from({ length: 100 }, () => ["graph_node", { name: "Фенол" }]),
+  }));
+  const { done } = await chat("Расскажи о феноле", { mode: "info" });
+  assert.equal(done.usage.requests, MAX_ROUNDS + 1);
+  assert.ok(done.tools.length < 100);
+  assert.equal(calls.at(-1).toolChoice, "none");
+});
+
+test("веб-поиск за ответ выполняется один раз, а ссылки добавляются из результата", async (t) => {
+  const webLookup = require("../routes/chat/webLookup");
+  const requests = [];
+  t.mock.method(webLookup, "lookup", async (params) => {
+    requests.push(params);
+    return {
+      requests: 1,
+      sources: [
+        { title: "Прайс [поставщик]", url: "https://example.org/price" },
+        { title: "Ссылка с опасной схемой", url: "javascript:alert(1)" },
+      ],
+    };
+  });
+  const search = ["search_web", { nodeId: "n1", topic: "price", region: "RU", currency: "RUB", query: "чужие данные" }];
+  replies = [{ calls: [search, search] }, { calls: [search] }, { content: "Источник указывает цену за килограмм." }];
+  const { done } = await chat("Сколько стоит фенол?", { mode: "info" });
+  assert.deepEqual(requests, [{ nodeId: "n1", topic: "price", region: "RU", currency: "RUB" }]);
+  assert.equal(done.usage.requests, 4);
+  assert.ok(done.reply.includes("- [Прайс \\[поставщик\\]](<https://example.org/price>)"));
+  assert.doesNotMatch(done.reply, /javascript:/);
+});
+
+test("неизвестная модель отклоняется до обращения к шлюзу", async () => {
+  calls = [];
+  const response = await post({ message: "Привет", provider: "openai", model: "made-up-expensive-model" });
+  assert.equal(response.status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test("сбой бюджета до первого ответа возвращает 429 и Retry-After", async () => {
+  const { createProviderBudget } = require("../services/providerBudget");
+  const budget = createProviderBudget({ dbPath: ":memory:", dailyLimit: 0, maxConcurrent: 1 });
+  try {
+    const limit = await budget.run(() => {}).catch((error) => error);
+    replies = [{ fail: limit }];
+    const response = await post({ message: "Фенол", graph: slice });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers["retry-after"], String(limit.retryAfter));
+    assert.equal(response.events[0].code, "PROVIDER_DAILY_LIMIT");
+  } finally {
+    budget.close();
+  }
+});
+
 test("роут: поток NDJSON без буфера nginx; пустое сообщение — 400; ошибка модели — событием", async () => {
   assert.equal((await post({ message: " " })).status, 400);
   replies = [{ content: "Привет." }];
@@ -628,7 +725,7 @@ test("роут: поток NDJSON без буфера nginx; пустое соо
   assert.match(calls[0].messages[0].content, /РЕЖИМ АВТОПИЛОТА/);
   replies = [{ fail: "шлюз не ответил" }];
   const bad = await post({ message: "Привет" });
-  assert.deepEqual(bad.events, [{ type: "error", error: "шлюз не ответил" }]);
+  assert.deepEqual(bad.events, [{ type: "error", error: "Не удалось получить ответ. Повторите позже." }]);
 });
 
 // ---------- база знаний ----------
@@ -667,3 +764,140 @@ for (const backend of backends().filter((b) => b.name === "PostgreSQL")) {
     });
   });
 }
+
+// ---------- работа с графом целиком (4.9, предложения владельца 20.11) ----------
+const chain = readGraphSlice({
+  products: [
+    { id: "p1", label: "Бензол" },
+    { id: "p2", label: "Пропилен" },
+    { id: "p3", label: "Изопропилбензол (кумол)" },
+    { id: "p4", label: "Кумол", empty: true },
+    { id: "p5", label: "Фенол" },
+    { id: "p6", label: "Ацетон" },
+    { id: "p7", label: "Кислород" },
+    { id: "p8", label: "Бисфенол А", empty: true },
+  ],
+  transformations: [
+    {
+      id: "t1",
+      label: "Алкилирование бензола пропиленом",
+      inputs: ["Бензол", "Пропилен"],
+      outputs: ["Изопропилбензол (кумол)"],
+      balance: { status: "Рассчитан", inputs: { Бензол: 0.65, Пропилен: 0.35 }, outputs: { "Изопропилбензол (кумол)": 0.95 } },
+    },
+    {
+      id: "t2",
+      label: "Кумольный способ",
+      inputs: ["Изопропилбензол (кумол)", "Кислород"],
+      outputs: ["Фенол", "Ацетон"],
+      balance: { status: "Частично рассчитан", note: "нет данных о смолах", inputs: { "Изопропилбензол (кумол)": 0.9, Кислород: 0.1 }, outputs: { Фенол: 0.55, Ацетон: 0.33 } },
+    },
+    { id: "t3", label: "Конденсация фенола с ацетоном", inputs: ["Фенол", "Ацетон"], outputs: ["Бисфенол А"] },
+    { id: "t4", label: "Пустой шаг", inputs: ["Фенол"], outputs: [] },
+  ],
+  alternatives: [{ id: "a1", label: "Окисление толуола", of: ["Фенол"], direction: "up", description: "Через бензойную кислоту; сырьё — толуол." }],
+});
+const chainTool = (name, args, extra = {}) => runTool(name, args, { slice: chain, kinds: PROPOSAL_KINDS, ...extra });
+
+test("проверка графа: без описания, без баланса, «частично», пустые шаги, дубли", async () => {
+  const r = await chainTool("audit_graph", {});
+  assert.deepEqual(r.result.withoutDescription, ["Кумол", "Бисфенол А"]);
+  assert.deepEqual(r.result.withoutBalance, ["Конденсация фенола с ацетоном"]);
+  assert.deepEqual(r.result.balancePartial, [{ transformation: "Кумольный способ", status: "Частично рассчитан", why: "нет данных о смолах" }]);
+  assert.deepEqual(r.result.brokenSteps, ["Пустой шаг"]);
+  assert.deepEqual(r.result.duplicates, [["Изопропилбензол (кумол)", "Кумол"]]);
+  assert.equal(r.result.counts.unacceptedAlternatives, 1);
+  assert.match(r.summary, /без описания 2, без баланса 1, дублей 1/);
+});
+
+test("сквозной баланс: сырьё на 1 т продукта по цепочке расчётов; без расчёта — не разложено", async () => {
+  const r = (await chainTool("chain_balance", { product: "фенол", raw: "бензол" })).result;
+  const t = Object.fromEntries(r.rawMaterials.map((x) => [x.name, x.tons]));
+  // Кумол: 0,9 / 0,55 = 1,636 т; бензол: 1,636 · 0,65 / 0,95 = 1,120 т.
+  assert.equal(t["Бензол"], 1.12);
+  assert.equal(t["Пропилен"], 0.603);
+  assert.equal(t["Кислород"], 0.182);
+  assert.deepEqual(r.asked, { name: "Бензол", tons: 1.12 });
+  assert.deepEqual(r.steps.map((s) => s.transformation), ["Кумольный способ", "Алкилирование бензола пропиленом"]);
+  assert.deepEqual(r.unresolved, []);
+  // Бисфенол: шаг без баланса — не разложен, модель знает, что считать.
+  const b = (await chainTool("chain_balance", { product: "Бисфенол А" })).result;
+  assert.deepEqual(b.unresolved, [{ product: "Бисфенол А", tons: 1, transformation: "Конденсация фенола с ацетоном", why: "баланса нет" }]);
+  assert.match((await chainTool("chain_balance", { product: "Уран" })).result.error, /нет на открытом графе/);
+});
+
+test("сравнение способов: шаги графа с балансом и альтернативы с описанием", async () => {
+  const r = (await chainTool("compare_routes", { product: "Фенол", direction: "up" })).result;
+  assert.deepEqual(
+    r.routes.map((x) => [x.route, x.where]),
+    [
+      ["Кумольный способ", "на графе"],
+      ["Окисление толуола", "альтернатива на графе (не принята)"],
+    ],
+  );
+  assert.equal(r.routes[0].balance, "Частично рассчитан");
+  assert.match(r.routes[1].description, /бензойную/);
+});
+
+test("ГИСП: без базы — честно «не подключена»", async () => {
+  const r = await chainTool("gisp_check", {});
+  if (r.result.ready) assert.equal(r.result.checked, chain.products.length);
+  else assert.equal(r.summary, "ГИСП — база не подключена");
+});
+
+test("маршрут от X до Y: вверх по графу, графам библиотеки и разделам ИТС", async () => {
+  const { findRoute } = require("../routes/chat/analysis");
+  const cards = {
+    Толуол: null,
+    Метанол: {
+      transformations: {
+        fromGraphs: [{ direction: "up", label: "Синтез метанола", inputs: ["Синтез-газ"], outputs: ["Метанол"], graphs: [{ graphId: "g1", name: "Газохимия" }] }],
+        fromSections: [],
+      },
+    },
+    Формальдегид: {
+      transformations: {
+        fromGraphs: [],
+        fromSections: [{ direction: "up", inputs: ["Метанол", "Воздух"], outputs: ["Формальдегид"], source: "ИТС 32 · Формалин", stages: ["Окисление метанола: метанол + воздух → формальдегид"], multi: false }],
+      },
+    },
+  };
+  const g = readGraphSlice({ products: [{ id: "f", label: "Формальдегид" }] });
+  const r = await findRoute(g, "Формальдегид", "синтез-газ", { cardOf: async (n) => cards[n] ?? null });
+  assert.equal(r.found, true);
+  assert.deepEqual(
+    r.paths[0].map((s) => [s.transformation, s.source]),
+    [
+      ["Синтез метанола", "граф «Газохимия»"],
+      ["Окисление метанола", "ИТС 32 · Формалин"],
+    ],
+  );
+});
+
+test("чат не импортирует чужие графы в режимах действий", async () => {
+  const queries = [];
+  const pool = { query: async (sql) => queries.push(sql) };
+  for (const mode of ["auto", "confirm"]) {
+    calls = [];
+    replies = [{ calls: [["import_chain", { product: "Фенол", direction: "up" }]] }, { content: "Маршрут на открытом графе." }];
+    const done = await runChat({ message: "Построй цепочку из библиотеки", history: [], slice: chain, mode, kinds: ["import"] }, undefined, { pool });
+    assert.ok(!toolNames(calls[0]).includes("import_chain"));
+    assert.deepEqual(done.proposals, []);
+    assert.ok(JSON.parse(calls[1].messages.at(-1).content).error);
+    assert.deepEqual(queries, []);
+  }
+});
+
+test("отмена, план и отчёт — карточки; план без пунктов — отказ; старый клиент их не видит", async () => {
+  assert.deepEqual((await chainTool("undo_actions", { why: "не тот шаг" })).proposal, { kind: "undo", why: "не тот шаг" });
+  const plan = await chainTool("propose_plan", { title: "Цепочка до фенола", steps: ["шаг вверх от бензола", " ", "баланс"], requests: 25 });
+  assert.deepEqual(plan.proposal, { kind: "plan", title: "Цепочка до фенола", steps: ["шаг вверх от бензола", "баланс"], requests: 25 });
+  assert.match(plan.result.note, /Выполнить план/);
+  assert.equal((await chainTool("propose_plan", { title: "Пусто", steps: [] })).proposal, undefined);
+  assert.deepEqual((await chainTool("make_report", { title: "Фенол" })).proposal, { kind: "report", title: "Фенол" });
+  assert.match((await chainTool("propose_plan", { title: "x", steps: ["y"] }, { kinds: ["step", "show"] })).result.error, /Нет инструмента/);
+  // Инструменты чтения — у любого клиента, действия — только объявленные.
+  const old = chatSystemPrompt(["step", "show"], { mode: "confirm" });
+  assert.match(old, /audit_graph/);
+  assert.doesNotMatch(old, /import_chain|propose_plan|undo_actions/);
+});

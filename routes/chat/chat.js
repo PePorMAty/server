@@ -5,8 +5,8 @@
 //       graph: срез открытого графа (graphSlice.js), provider?, model?,
 //       proposals?: ["step", "show", "codes", …] — какие карточки предложений
 //       умеет клиент (tools.js); без поля — шаг и показ, как в первой версии;
-//       mode?: "confirm" | "auto" — с подтверждением (по умолчанию) или
-//       автопилот: сайт выполняет действия сам и присылает итог;
+//       mode?: "info" | "confirm" | "auto" — справка (по умолчанию), действия
+//       с подтверждением или автопилот;
 //       continuation?: true — это итог автопилота, а не слова человека }
 //   → поток строк JSON (NDJSON), по событию на строку:
 //     { type: "tool", name, args, summary }      — модель смотрит базу/граф
@@ -30,20 +30,33 @@
 // ей один раз возвращают ответ переделать.
 
 const express = require("express");
+const { randomUUID } = require("node:crypto");
 
 const { callChatTools } = require("../sources/utils");
 const { sourcesStoreKind } = require("../../db/sourcesDb");
+const { isProviderLimitError } = require("../../services/providerBudget");
 const { readGraphSlice } = require("./graphSlice");
-const { chatSystemPrompt } = require("./prompt");
+const { chatSystemPrompt, graphContextText } = require("./prompt");
 const { toolsFor, runTool, readKinds, DEFAULT_KINDS, PROPOSAL_TOOLS } = require("./tools");
 const { prefetchContext } = require("./context");
+const { recordChat } = require("./trace");
 
 const router = express.Router();
 
 /** Кругов «модель → инструменты» на одно сообщение. */
 const MAX_ROUNDS = 4;
+const MAX_CALLS_PER_ROUND = 8;
 const MAX_HISTORY = 12;
 const MAX_MESSAGE = 4000;
+// Публичный API принимает только модели, доступные в настройках приложения.
+const CHAT_MODELS = {
+  openai: new Set(["gpt-5-mini", "gpt-5"]),
+  qwen: new Set([
+    "qwen3.7-plus", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.6-flash",
+    "deepseek-v4-pro-0813", "deepseek-v4-pro", "deepseek-v4-flash-0731", "deepseek-v4.1-flash",
+    "glm-5.3", "glm-5.2",
+  ]),
+};
 
 /** Последние реплики разговора — только текст, без инструментов. */
 function readHistory(raw) {
@@ -60,6 +73,26 @@ function parseArgs(raw) {
   } catch {
     return {};
   }
+}
+
+function readMode(raw) {
+  return raw === "auto" || raw === "confirm" ? raw : "info";
+}
+
+function webFootnotes(sources) {
+  const links = new Map();
+  for (const source of sources.slice(0, 5)) {
+    let url;
+    try {
+      url = new URL(source.url);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== "https:" || url.username || url.password) continue;
+    const title = String(source.title ?? "").replace(/[\\`*_\[\]{}()#<>!|&]/g, "\\$&").replace(/\s+/g, " ").trim();
+    links.set(url.href, `- [${title || url.hostname}](<${url.href}>)`);
+  }
+  return links.size ? `\n\n**Источники веб-поиска**\n${[...links.values()].join("\n")}` : "";
 }
 
 /**
@@ -137,12 +170,11 @@ function claimedTool(reply, available) {
   return found ? found[1] : null;
 }
 
-/** Базы для инструментов: источники и библиотека графов в PostgreSQL. */
+/** Публичные разделы ИТС в PostgreSQL. */
 async function knowledgeBases() {
   if (sourcesStoreKind() !== "pg") return {};
   const conn = await require("../local-sources/utils/store").connection();
-  const pool = require("../graph-files/store").storeKind() === "pg" ? require("../../db/pool").getPool() : null;
-  return { conn, pool };
+  return { conn };
 }
 
 /**
@@ -150,35 +182,31 @@ async function knowledgeBases() {
  * Возвращает итог (то же, что событие done).
  */
 async function runChat(
-  { message, history, slice, provider, model, signal, kinds = DEFAULT_KINDS, mode = "confirm", continuation = false },
+  { message, history, slice, provider, model, signal, kinds = DEFAULT_KINDS, mode: rawMode, continuation = false },
   emit = () => {},
   bases = {},
 ) {
   const proposals = [];
   const tools = [];
   const usage = { requests: 0, tokens: 0 };
+  const mode = readMode(rawMode);
   let usedModel = model || null;
-  const ctx = { slice, kinds, mode, provider, model, signal, ...bases };
-  const toolDefs = toolsFor(kinds);
+  const ctx = { conn: bases.conn, slice, kinds, mode, provider, model, signal };
+  const toolDefs = toolsFor(kinds, mode);
   const t0 = Date.now();
+  const traceId = randomUUID();
+  let webSources = [];
 
-  // Справка — в системный промпт: второе системное сообщение посреди
-  // разговора не все модели шлюза понимают.
   const pre = await prefetchContext(slice, message, { runTool, ctx });
-  for (const step of pre.steps) {
-    tools.push(step);
-    emit({ type: "tool", ...step });
-  }
-  const system = chatSystemPrompt(slice, kinds, { mode });
+  const data = JSON.stringify({ graph: graphContextText(slice), reference: pre.facts });
   const messages = [
-    { role: "system", content: pre.text ? `${system}\n\n${pre.text}` : system },
+    { role: "system", content: chatSystemPrompt(kinds, { mode }) },
     ...history,
-    { role: "user", content: message },
+    { role: "user", content: `СПРАВОЧНЫЕ ДАННЫЕ (JSON)\n${data}\n\nЗАПРОС ПОЛЬЗОВАТЕЛЯ\n${message}` },
   ];
   let corrected = null;
   // Следующий круг — с обязательным вызовом этого действия (после поправки).
   let forceTool = null;
-  let forced = null;
   const available = new Set(toolDefs.map((t) => t.function.name));
   // Круг «только действия» после кругов чтения: модель четыре раза искала
   // по ИТС, а в последнем круге инструментов уже не было — и вызов баланса
@@ -188,12 +216,17 @@ async function runChat(
   let actLeft = 1;
 
   for (let round = 0; ; round++) {
+    signal?.throwIfAborted();
     let phase = "all";
     if (forceTool) phase = "force";
     else if (round >= MAX_ROUNDS) phase = actLeft-- > 0 && actionDefs.length ? "act" : "none";
+    const activeDefs = phase === "none" ? []
+      : phase === "act" ? actionDefs
+      : phase === "force" ? actionDefs.filter((t) => t.function.name === forceTool)
+      : toolDefs;
     const r = await callChatTools({
       messages,
-      tools: phase === "act" ? actionDefs : toolDefs,
+      tools: activeDefs,
       toolChoice: phase === "none" ? "none" : phase === "force" ? { type: "function", function: { name: forceTool } } : "auto",
       provider,
       model,
@@ -203,17 +236,24 @@ async function runChat(
     forceTool = null;
     usage.tokens += r.usage?.total_tokens ?? 0;
     usedModel = r.model || usedModel;
-    const calls = phase === "none" ? [] : r.message?.tool_calls ?? [];
+    // До первого ответа заголовки ещё можно поставить по ошибке лимита.
+    if (round === 0) {
+      for (const step of pre.steps) {
+        tools.push(step);
+        emit({ type: "tool", ...step });
+      }
+    }
+    const modelCalls = r.message?.tool_calls;
+    const calls = phase !== "none" && Array.isArray(modelCalls) ? modelCalls.slice(0, MAX_CALLS_PER_ROUND) : [];
     if (!calls.length) {
       let reply = String(r.message?.content ?? "").trim();
       // «Показал» без действия: на графе ничего не произошло. Один раз
       // возвращаем ответ — модель вызовет инструмент или ответит честно.
       // Итог автопилота — не тот случай: «добавил» там правда.
-      const claimed = !continuation && !proposals.length && !corrected ? claimedAction(reply) : null;
+      const claimed = mode !== "info" && !(mode === "auto" && continuation) && !proposals.length && !corrected ? claimedAction(reply) : null;
       if (claimed) {
         corrected = claimed;
         forceTool = claimedTool(reply, available);
-        forced = forceTool;
         messages.push({ role: "assistant", content: reply });
         messages.push({
           role: "user",
@@ -222,35 +262,37 @@ async function runChat(
         continue;
       }
       if (r.finishReason === "length") reply += "\n\n…(ответ оборван: модель упёрлась в предел длины — спросите короче)";
+      if (!reply) reply = "Не удалось подготовить ответ. Попробуйте уточнить вопрос.";
       const done = {
         type: "done",
-        reply,
+        reply: reply + webFootnotes(webSources),
         proposals,
         tools,
         usage,
         model: usedModel,
       };
-      // Строка в лог pm2: по ней видно, смотрела ли модель базу и граф.
-      const called = tools.filter((t) => !t.summary?.startsWith("справка")).map((t) => t.name);
-      console.log(
-        `[chat] ${usedModel} · ${mode}${continuation ? " · итог автопилота" : ""}: запросов ${usage.requests}, справка ${pre.steps.length}, инструменты: ${called.join(", ") || "—"}, действий ${proposals.length}${corrected ? `, поправка «${corrected}» без действия${forced ? ` (обязательный ${forced})` : ""}` : ""}${r.finishReason && r.finishReason !== "stop" ? `, конец: ${r.finishReason}` : ""}, ${Date.now() - t0} мс`,
-      );
+      recordChat({ mode, usage, tools, proposals, elapsedMs: Date.now() - t0, traceId });
       emit(done);
       return done;
     }
-    // Ответ модели с вызовами — в разговор как есть: следующий круг видит,
-    // что она спросила, и ответы инструментов по их id.
+    // Следующий круг получает обработанные вызовы и ответы по их id.
     messages.push({ role: "assistant", content: r.message.content ?? "", tool_calls: calls });
+    const active = new Set(activeDefs.map((t) => t.function.name));
     for (const call of calls) {
+      signal?.throwIfAborted();
       const name = call.function?.name;
       const args = parseArgs(call.function?.arguments);
       let out;
       try {
-        out = await runTool(name, args, ctx);
+        out = active.has(name)
+          ? await runTool(name, args, ctx)
+          : { result: { error: "Инструмент недоступен в этом режиме или круге." }, summary: "инструмент недоступен" };
       } catch (e) {
-        console.error(`[chat] инструмент ${name}:`, e.message);
-        out = { result: { error: `Инструмент не сработал: ${e.message}` }, summary: `${name} — ошибка` };
+        if (signal?.aborted || isProviderLimitError(e)) throw e;
+        console.error("[chat] tool failed");
+        out = { result: { error: "Инструмент временно недоступен." }, summary: "ошибка инструмента" };
       }
+      if (name === "search_web" && out.result.sources?.length) webSources = out.result.sources;
       // Инструменты, которые сами спрашивают модель (check_steps), — в счётчик.
       usage.requests += out.requests ?? 0;
       const step = { name, args, summary: out.summary };
@@ -272,8 +314,13 @@ router.post("/gpt/chat", async (req, res) => {
   const slice = readGraphSlice(req.body?.graph);
   const provider = req.body?.provider ? String(req.body.provider).trim() : undefined;
   const model = req.body?.model ? String(req.body.model).trim() : undefined;
+  const providerName = provider || process.env.AI_PROVIDER || "openai";
+  const allowed = Object.hasOwn(CHAT_MODELS, providerName) ? CHAT_MODELS[providerName] : null;
+  if ((provider && !allowed) || (model && !allowed?.has(model))) {
+    return res.status(400).json({ success: false, error: "Выбранный провайдер или модель недоступны для чата." });
+  }
   const kinds = readKinds(req.body?.proposals);
-  const mode = req.body?.mode === "auto" ? "auto" : "confirm";
+  const mode = readMode(req.body?.mode);
   const continuation = req.body?.continuation === true;
 
   res.status(200);
@@ -289,15 +336,23 @@ router.post("/gpt/chat", async (req, res) => {
     if (!res.writableEnded) res.write(`${JSON.stringify(event)}\n`);
   };
   try {
-    const bases = await knowledgeBases().catch((e) => {
-      console.warn("[chat] база знаний недоступна:", e.message);
+    const bases = await knowledgeBases().catch(() => {
+      console.warn("[chat] knowledge base unavailable");
       return {};
     });
     await runChat({ message, history, slice, provider, model, kinds, mode, continuation, signal: controller.signal }, emit, bases);
   } catch (e) {
     if (!controller.signal.aborted) {
-      console.error("[chat] ошибка:", e.message);
-      emit({ type: "error", error: e.message });
+      if (isProviderLimitError(e)) {
+        if (!res.headersSent) {
+          res.status(e.status);
+          if (e.retryAfter != null) res.setHeader("Retry-After", String(e.retryAfter));
+        }
+        emit({ type: "error", error: e.message, code: e.code, ...(e.retryAfter != null ? { retryAfter: e.retryAfter } : {}) });
+      } else {
+        console.error("[chat] request failed");
+        emit({ type: "error", error: "Не удалось получить ответ. Повторите позже." });
+      }
     }
   } finally {
     if (!res.writableEnded) res.end();
