@@ -915,3 +915,29 @@ test("автопилот получает исходное составное п
   assert.match(input, /ИТОГ АВТОПИЛОТА[\s\S]*краткое описание записано/);
   assert.doesNotMatch(calls[0].messages[0].content, /краткое описание записано/);
 });
+
+test("информационный чат не показывает имитацию действий и не повторяет её из истории", async () => {
+  calls = [];
+  const imitation = "Строю шаг вверх от аммиака.\n\n(действия этого ответа: step — выполнено)";
+  replies = [{ content: imitation }];
+  const { done } = await chat("Построй шаг вверх от аммиака", {
+    mode: "info",
+    history: [
+      { role: "assistant", content: imitation },
+      { role: "assistant", content: "Аммиак применяют в производстве удобрений." },
+    ],
+  });
+  assert.match(done.reply, /Информационный чат не меняет граф/);
+  assert.doesNotMatch(done.reply, /Строю|действия этого ответа/);
+  assert.deepEqual(done.proposals, []);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].messages.some((m) => m.content === "Аммиак применяют в производстве удобрений."));
+  assert.ok(!calls[0].messages.some((m) => m.content === imitation));
+});
+
+test("информационный чат сохраняет описание технологии и инструкции для пользователя", async () => {
+  const content = "Аммиак получают из азота и водорода. Чтобы добавить шаг, выберите «Вверх» у нужного узла.";
+  replies = [{ content }];
+  const { done } = await chat("Как показать синтез аммиака?", { mode: "info" });
+  assert.equal(done.reply, content);
+});

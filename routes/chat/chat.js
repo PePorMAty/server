@@ -58,10 +58,22 @@ const CHAT_MODELS = {
   ]),
 };
 
+const INFO_ACTION_REPLY = "Информационный чат не меняет граф. Могу объяснить, как построить шаг или внести изменения вручную.";
+
+const ACTION_RECEIPT = /(?:^|\n)\s*\(действия этого ответа:/u;
+const GRAPH_ACTION_IN_PROGRESS = /(?:^|[.!?\n])\s*(?:[-–—]\s*)?(?:я\s+)?(?:сейчас\s+|уже\s+)?(?:достраиваю|строю|достроил[а]?|построил[а]?|построю|добавляю|добавил[а]?|добавлю|создаю|создал[а]?|удаляю|удалил[а]?|переименовываю|переименовал[а]?|запускаю|запустил[а]?|заполняю|заполнил[а]?)\s+[^.!?\n]{0,80}(?:шаг|граф|цепочк|узел|карточк|описание|преобразование)/u;
+const GRAPH_ACTION_COMPLETED = /(?:^|[.!?\n])\s*(?:новый\s+)?(?:шаг|узел|преобразование)[^.!?\n]{0,60}\s(?<!не\s)(?:построен[ао]?|добавлен[ао]?|создан[ао]?|запущен[ао]?)(?=[^а-я]|$)/u;
+
+function isInfoActionClaim(message) {
+  const text = message.toLowerCase().replace(/ё/g, "е").replace(/[*_`]/g, "");
+  return ACTION_RECEIPT.test(text) || GRAPH_ACTION_IN_PROGRESS.test(text) || GRAPH_ACTION_COMPLETED.test(text);
+}
+
 /** Последние реплики разговора — только текст, без инструментов. */
-function readHistory(raw) {
+function readHistory(raw, mode) {
   return (Array.isArray(raw) ? raw : [])
     .filter((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && m.content.trim())
+    .filter((m) => mode !== "info" || m.role !== "assistant" || !isInfoActionClaim(m.content))
     .slice(-MAX_HISTORY)
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_MESSAGE) }));
 }
@@ -207,7 +219,7 @@ async function runChat(
     : `ЗАПРОС ПОЛЬЗОВАТЕЛЯ\n${message}`;
   const messages = [
     { role: "system", content: chatSystemPrompt(kinds, { mode }) },
-    ...history,
+    ...readHistory(history, mode),
     { role: "user", content: `СПРАВОЧНЫЕ ДАННЫЕ (JSON)\n${data}\n\n${request}` },
   ];
   let corrected = null;
@@ -267,7 +279,8 @@ async function runChat(
         });
         continue;
       }
-      if (r.finishReason === "length") reply += "\n\n…(ответ оборван: модель упёрлась в предел длины — спросите короче)";
+      if (mode === "info" && isInfoActionClaim(reply)) reply = INFO_ACTION_REPLY;
+      else if (r.finishReason === "length") reply += "\n\n…(ответ оборван: модель упёрлась в предел длины — спросите короче)";
       if (!reply) reply = "Не удалось подготовить ответ. Попробуйте уточнить вопрос.";
       const done = {
         type: "done",
@@ -316,7 +329,7 @@ async function runChat(
 router.post("/gpt/chat", async (req, res) => {
   const message = String(req.body?.message ?? "").trim().slice(0, MAX_MESSAGE);
   if (!message) return res.status(400).json({ success: false, error: "message is required" });
-  const history = readHistory(req.body?.history);
+  const history = req.body?.history;
   const slice = readGraphSlice(req.body?.graph);
   const provider = req.body?.provider ? String(req.body.provider).trim() : undefined;
   const model = req.body?.model ? String(req.body.model).trim() : undefined;
