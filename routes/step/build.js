@@ -206,6 +206,9 @@ const STEP_BUILD_SYSTEM = `Ты — парсер производственны�
 - Если точного или семантического совпадения нет — дай короткое рыночно-понятное название.
 `;
 
+const normalize = (s) =>
+  String(s || "").toLowerCase().replace(/ё/g, "е").trim().replace(/\s+/g, " ");
+
 const EMPTY_LIST_WORDS =
   /^(?:—|–|-|нет|нет данных|не найден[оаы]?|не указан[оаы]?|отсутству\w*)\.?$/i;
 
@@ -458,11 +461,24 @@ router.post("/gpt/step/build", async (req, res) => {
   }
 
   const sufficiency = sufficiencyOf(techText);
-  if (sufficiency === "partial" || sufficiency === "unresolved") {
+  const partial = sufficiency === "partial";
+  const documented = partial ? {
+    inputs: listedInMain(techText, "Из чего производят"),
+    outputs: listedInMain(techText, "Что производят"),
+    byproducts: listedInMain(techText, "Побочные продукты"),
+  } : null;
+  const anchor = normalize(productName);
+  const near = direction === "up" ? documented?.outputs : documented?.inputs;
+  const far = direction === "up" ? documented?.inputs : documented?.outputs;
+  const anchorSubstance = partial && identify(productName)?.canon;
+  const documentedLink = near?.some((name) => normalize(name) === anchor) &&
+    far?.some((name) => normalize(name) !== anchor &&
+      (!anchorSubstance || identify(name)?.canon !== anchorSubstance));
+  if (sufficiency === "unresolved" || (partial && !documentedLink)) {
     return res.status(422).json({
       success: false,
       sufficiency,
-      error: "Обобщение не подтверждает полный шаг. Дополните источники и повторите обобщение.",
+      error: "Обобщение не подтверждает связь раскрываемого продукта с другим продуктом. Дополните источники и повторите обобщение.",
     });
   }
 
@@ -566,13 +582,6 @@ router.post("/gpt/step/build", async (req, res) => {
     )
       .map((n) => String(n || "").trim())
       .filter(Boolean);
-
-    const normalize = (s) =>
-      String(s || "")
-        .toLowerCase()
-        .replace(/ё/g, "е")
-        .trim()
-        .replace(/\s+/g, " ");
 
     const baseName = (s) =>
       normalize(s)
@@ -763,6 +772,23 @@ router.post("/gpt/step/build", async (req, res) => {
       );
     }
     step.byproducts = byproducts;
+
+    if (documented) {
+      // Состав частичного шага определяют списки обобщения. Разборщик
+      // дополняет карточки этих продуктов, но не может добавлять новые.
+      const declared = (names, products) => names.map((name) => {
+        const entry = products.find((p) => normalize(p.name) === normalize(name));
+        return markProduct({ ...entry, name: normalize(name) === anchor ? productName : capitalized(name) });
+      });
+      step.inputProducts = declared(documented.inputs, step.inputProducts);
+      step.outputProducts = declared(documented.outputs, step.outputProducts);
+      step.byproducts = declared(documented.byproducts, step.byproducts)
+        .filter((p) => ![...step.inputProducts, ...step.outputProducts].some((other) => sameName(p.name, other.name)));
+      step.transformation.notes = [
+        "Частично подтверждённый шаг. Состав входов и выходов может быть неполным.",
+        ...trNotes,
+      ];
+    }
 
     // Одно вещество дважды на одной стороне — и от разборщика, а не только от
     // страховок выше («Углекислый газ, Оксид углерода IV»): оставляем одно,
