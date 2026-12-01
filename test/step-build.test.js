@@ -302,9 +302,26 @@ test("близкие, но разные вещества не сливаются
   assert.deepEqual(names(e.body.step.outputProducts), ["Оксид этилена"]);
 });
 
-test("неполное обобщение с заполненными списками не запускает построение", async () => {
-  for (const sufficiency of ["partial", "unresolved"]) {
-    const techText = `## Шаг\n- **Из чего производят:** [Сырьё]\n- **Что производят:** [Продукт]\n\n# Примечания\n- **Достаточность данных:** ${sufficiency}`;
+test("частичное обобщение строит документированное преобразование без придуманных продуктов", async () => {
+  for (const direction of ["up", "down"]) {
+    const productName = direction === "up" ? "Продукт" : "Сырьё";
+    const techText = text({ inp: "[Сырьё]", out: "[Продукт]" }) + "\n# Примечания\n- **Достаточность данных:** partial";
+    const result = await build({ productName, direction, techText }, step(["Сырьё", "Лишний вход"], ["Продукт", "Лишний выход"]));
+    assert.equal(result.status, 200);
+    assert.deepEqual(names(result.body.step.inputProducts), ["Сырьё"]);
+    assert.deepEqual(names(result.body.step.outputProducts), ["Продукт"]);
+    assert.match(result.body.step.transformation.notes.join(" "), /Частично подтверждённый шаг/);
+  }
+});
+
+test("неустановленное преобразование и частичное без подтверждённой связи отклоняются без модели", async () => {
+  for (const [sufficiency, inp, out] of [
+    ["unresolved", "[Сырьё]", "[Продукт]"],
+    ["partial", "[]", "[Продукт]"],
+    ["partial", "[Другое сырьё]", "[Продукт]"],
+    ["partial", "[Сырьё]", "[Сырьё]"],
+  ]) {
+    const techText = text({ inp, out }) + `\n# Примечания\n- **Достаточность данных:** ${sufficiency}`;
     const result = await build({ productName: "Сырьё", direction: "down", techText });
     assert.equal(result.status, 422);
     assert.equal(modelCalls, 0);
