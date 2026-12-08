@@ -39,6 +39,7 @@ const { readGraphSlice } = require("./graphSlice");
 const { chatSystemPrompt, graphContextText } = require("./prompt");
 const { toolsFor, runTool, readKinds, DEFAULT_KINDS, PROPOSAL_TOOLS } = require("./tools");
 const { prefetchContext } = require("./context");
+const { sourceFootnotes } = require("./citations");
 const { recordChat } = require("./trace");
 
 const router = express.Router();
@@ -89,22 +90,6 @@ function parseArgs(raw) {
 
 function readMode(raw) {
   return raw === "auto" || raw === "confirm" ? raw : "info";
-}
-
-function webFootnotes(sources) {
-  const links = new Map();
-  for (const source of sources.slice(0, 5)) {
-    let url;
-    try {
-      url = new URL(source.url);
-    } catch {
-      continue;
-    }
-    if (url.protocol !== "https:" || url.username || url.password) continue;
-    const title = String(source.title ?? "").replace(/[\\`*_\[\]{}()#<>!|&]/g, "\\$&").replace(/\s+/g, " ").trim();
-    links.set(url.href, `- [${title || url.hostname}](<${url.href}>)`);
-  }
-  return links.size ? `\n\n**Источники веб-поиска**\n${[...links.values()].join("\n")}` : "";
 }
 
 /**
@@ -213,6 +198,7 @@ async function runChat(
     ? originalTask.trim().slice(0, MAX_MESSAGE)
     : "";
   const pre = await prefetchContext(slice, task || message, { runTool, ctx });
+  const referenceSources = [...pre.sources];
   const data = JSON.stringify({ graph: graphContextText(slice), reference: pre.facts });
   const request = task
     ? `ИСХОДНОЕ ПОРУЧЕНИЕ ПОЛЬЗОВАТЕЛЯ\n${task}\n\nИТОГ АВТОПИЛОТА\n${message}`
@@ -284,7 +270,7 @@ async function runChat(
       if (!reply) reply = "Не удалось подготовить ответ. Попробуйте уточнить вопрос.";
       const done = {
         type: "done",
-        reply: reply + webFootnotes(webSources),
+        reply: reply + sourceFootnotes(referenceSources, "Источники из графа и базы") + sourceFootnotes(webSources, "Источники веб-поиска"),
         proposals,
         tools,
         usage,
@@ -312,6 +298,7 @@ async function runChat(
         out = { result: { error: "Инструмент временно недоступен." }, summary: "ошибка инструмента" };
       }
       if (name === "search_web" && out.result.sources?.length) webSources = out.result.sources;
+      else if (out.sources?.length) referenceSources.unshift(...out.sources);
       // Инструменты, которые сами спрашивают модель (check_steps), — в счётчик.
       usage.requests += out.requests ?? 0;
       const step = { name, args, summary: out.summary };

@@ -28,7 +28,7 @@ const crypto = require("crypto");
 const { sourcesStoreKind } = require("../../db/sourcesDb");
 const { isProviderLimitError } = require("../../services/providerBudget");
 const { findProducts, findTransformations, findAlternatives, findNode } = require("./graphSlice");
-const { openGraphNode } = require("./context");
+const { openGraphNode, graphSources } = require("./context");
 const { TOPICS, REGIONS, CURRENCIES } = require("./webLookup");
 
 const DIRECTION = { up: "вверх — из чего его делают", down: "вниз — что из него делают" };
@@ -140,7 +140,7 @@ const TOOLS = [
   ),
   fn(
     "graph_node",
-    "Узел открытого графа — продукт или преобразование. У продукта: какими преобразованиями его получают и во что он идёт, альтернативы, источники, которые мастер шага уже нашёл (база ИТС и интернет — их видно на графе). У преобразования: сырьё, продукты и последний расчёт материального баланса (статус, на что, причина «частично»).",
+    "Узел открытого графа — продукт или преобразование. У продукта: какими преобразованиями его получают и во что он идёт, альтернативы, источники, которые мастер шага уже нашёл (база ИТС и интернет — их видно на графе). У преобразования: сырьё, продукты и последний сохранённый расчёт материального баланса: база, детали расчёта, итог, источник и причина неполноты, если они сохранены.",
     { name: { type: "string", description: "Название продукта или преобразования" } },
     ["name"],
   ),
@@ -450,6 +450,7 @@ async function runTool(name, args, ctx) {
     const node = openGraphNode(ctx.slice, product);
     return {
       result: node,
+      sources: graphSources(node),
       summary: node.found ? `«${product}» на графе` : `«${product}» — на графе нет`,
     };
   }
@@ -847,6 +848,8 @@ async function runTool(name, args, ctx) {
     const n = card.counts;
     return {
       result: briefCard(card, findProducts(ctx.slice, product).length > 0),
+      sources: [card.sections.up, card.sections.down].flatMap((sections) =>
+        sections.slice(0, 6).map((s) => ({ title: `${s.docTitle} · ${s.title} (${s.pages})`, url: s.url }))),
       summary: `карточка «${product}»: разделов ${n.sectionsUp + n.sectionsDown}`,
     };
   }
@@ -868,6 +871,7 @@ async function runTool(name, args, ctx) {
           allWords: r.match === "all",
         })),
       },
+      sources: found.map((r) => ({ title: `${r.docTitle} · ${r.title} (${r.pages})`, url: r.url })),
       summary: `поиск в ИТС «${query}»${product ? ` у «${product}» ${DIRECTION[direction] ?? ""}` : ""}: ${found.length}`,
     };
   }
