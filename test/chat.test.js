@@ -941,3 +941,47 @@ test("информационный чат сохраняет описание т
   const { done } = await chat("Как показать синтез аммиака?", { mode: "info" });
   assert.equal(done.reply, content);
 });
+
+test("справка о выбранном преобразовании даёт детали сохранённого баланса и ссылку на PDF", async () => {
+  calls = [];
+  replies = [{ content: "Неувязка 2 кг по сохранённому расчёту." }];
+  const graph = readGraphSlice({
+    selectedLabel: "Синтез аммиака",
+    transformations: [{
+      id: "synthesis", label: "Синтез аммиака", inputs: ["Азот", "Водород"], outputs: ["Аммиак"],
+      balance: {
+        status: "Частично рассчитан", basis: "Азот",
+        details: "База расчёта: 1 т азота\nНеувязка: 2 кг",
+        sources: [
+          { title: "ИТС 2 · Синтез аммиака", url: "local-sources/documents/12/file?section=40#page=24" },
+          { title: "Недопустимый путь", url: "local-sources/../settings" },
+        ],
+      },
+    }],
+  });
+  const { done } = await chat("Покажи детали баланса этого преобразования", { mode: "info", slice: graph });
+  assert.match(calls[0].messages.at(-1).content, /База расчёта: 1 т азота/);
+  assert.match(done.reply, /\[ИТС 2 · Синтез аммиака\]\(<local-sources\/documents\/12\/file\?section=40#page=24>\)/);
+  assert.doesNotMatch(done.reply, /settings/);
+  assert.deepEqual(done.proposals, []);
+});
+
+test("информационный чат прикладывает реальные ссылки к результатам поиска по ИТС", async (t) => {
+  const sourcesDb = process.env.SOURCES_STORE;
+  process.env.SOURCES_STORE = "pg";
+  t.after(() => {
+    if (sourcesDb === undefined) delete process.env.SOURCES_STORE;
+    else process.env.SOURCES_STORE = sourcesDb;
+  });
+  t.mock.method(require("../routes/knowledge/chunks"), "chunksReady", async () => true);
+  t.mock.method(require("../routes/knowledge/search"), "searchSections", async () => [
+    { docTitle: "ИТС 31", title: "Раздел о метионине", pages: "стр. 33–51", url: "local-sources/documents/17/file?section=60#page=34", excerpt: "Выдержка", match: "all" },
+  ]);
+  replies = [
+    { calls: [["search_sources", { query: "метионин" }], ["search_sources", { query: "метионин корм" }]] },
+    { content: "Источник — ИТС 31." },
+  ];
+  const done = await runChat({ message: "Дай источник", history: [], slice, mode: "info" }, () => {}, { conn: {} });
+  assert.ok(done.reply.includes(String.raw`[ИТС 31 · Раздел о метионине \(стр. 33–51\)]`));
+  assert.equal((done.reply.match(/local-sources\/documents\/17\/file/g) || []).length, 1);
+});

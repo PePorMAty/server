@@ -12,37 +12,56 @@
 //
 // Человек видит справку в «Что смотрел ИИ», как вызовы инструментов.
 
-const { graphNode, findProducts } = require("./graphSlice");
+const { graphNode, findProducts, describeTransformation } = require("./graphSlice");
 const { mentionedNodes } = require("./mentions");
+
+const { sourceReferences } = require("./citations");
+
+function graphSources(node) {
+  return sourceReferences([
+    ...(node.transformations ?? []).flatMap((t) => t.balance?.sources ?? []),
+    ...Object.values(node.foundSources ?? {}).flatMap(({ up, down }) => [...(up?.refs ?? []), ...(down?.refs ?? [])]),
+  ]);
+}
 
 /** Карточек знаний в справке — не больше: каждая — сотни токенов. */
 const MAX_CARDS = 2;
 
 /**
- * @returns {{ facts: object, steps: { name, args, summary }[] }} facts — для
+ * @returns {{ facts: object, steps: { name, args, summary }[], sources: { title, url }[] }} facts — для
  *   сообщения с данными, steps — для «Что смотрел ИИ».
  */
 async function prefetchContext(slice, message, { runTool, ctx } = {}) {
   const found = mentionedNodes(slice, message);
   const steps = [];
   const facts = {};
+  const sources = [];
+  const selectedTransformation = slice.selectedId
+    ? slice.transformations.find((t) => t.id === slice.selectedId)
+    : !slice.selected && slice.transformations.find((t) => t.label === slice.selectedLabel);
 
   // Узлы графа: выбранный и упомянутые продукты — с соседями.
   const productNames = [
-    ...(slice.selectedLabel ? [slice.selectedLabel] : []),
+    ...(slice.selectedLabel && !selectedTransformation ? [slice.selectedLabel] : []),
     ...found.products.map((p) => p.label),
   ].filter((n, i, all) => all.indexOf(n) === i);
   const nodes = productNames.map((name) => openGraphNode(slice, name)).filter((n) => n.found);
   if (nodes.length) {
     facts.graphNodes = nodes;
+    sources.push(...nodes.flatMap(graphSources));
     steps.push({ name: "graph_node", args: { names: productNames }, summary: `справка: узлы графа — ${nodes.map((n) => `«${n.nodes?.[0] ?? n.transformations[0].transformation}»`).join(", ")}` });
   }
-  if (found.transformations.length) {
-    facts.transformations = found.transformations.map((t) => ({ transformation: t.label, inputs: t.inputs, outputs: t.outputs }));
+  const transformations = [
+    ...(selectedTransformation ? [selectedTransformation] : []),
+    ...found.transformations.filter((t) => t.id !== selectedTransformation?.id),
+  ].slice(0, 5);
+  if (transformations.length) {
+    facts.transformations = transformations.map(describeTransformation);
+    sources.push(...graphSources({ transformations: facts.transformations }));
     steps.push({
       name: "graph_node",
-      args: { transformations: found.transformations.map((t) => t.label) },
-      summary: `справка: преобразования — ${found.transformations.map((t) => `«${t.label}»`).join(", ")}`,
+      args: { transformations: transformations.map((t) => t.label) },
+      summary: `справка: преобразования — ${transformations.map((t) => `«${t.label}»`).join(", ")}`,
     });
   }
   if (found.alternatives.length) {
@@ -59,6 +78,7 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
         const out = await runTool("product_card", { name }, ctx);
         if (!out.result?.error) {
           cards.push({ product: name, ...out.result });
+          sources.push(...(out.sources ?? []));
           steps.push({ name: "product_card", args: { name }, summary: `справка: ${out.summary}` });
         }
       } catch {
@@ -68,7 +88,7 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
     if (cards.length) facts.productCards = cards;
   }
 
-  return { facts, steps };
+  return { facts, steps, sources };
 }
 
 function openGraphNode(slice, name) {
@@ -78,4 +98,4 @@ function openGraphNode(slice, name) {
   return { ...node, products };
 }
 
-module.exports = { prefetchContext, openGraphNode };
+module.exports = { prefetchContext, openGraphNode, graphSources };

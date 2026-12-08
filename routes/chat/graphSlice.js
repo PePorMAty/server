@@ -29,6 +29,7 @@
 
 const { readProductContext } = require("../shared/productContext");
 const { mentions } = require("./mentions");
+const { sourceReferences } = require("./citations");
 const { productKeys } = require("../local-sources/utils/store");
 
 const LIMITS = { products: 600, transformations: 400, alternatives: 200, recent: 10, label: 200, ends: 20, name: 200, titles: 5, note: 600, withSources: 80, selection: 60 };
@@ -40,7 +41,8 @@ function readFound(v) {
   if (!v || typeof v !== "object") return null;
   const titles = (Array.isArray(v.titles) ? v.titles : []).map((x) => clean(x, LIMITS.label)).filter(Boolean).slice(0, LIMITS.titles);
   const count = Math.max(titles.length, Math.min(Number(v.count) || 0, 999));
-  return count ? { count, titles } : null;
+  const refs = sourceReferences(v.refs);
+  return count || refs.length ? { count: Math.max(count, refs.length), titles, ...(refs.length ? { refs } : {}) } : null;
 }
 
 function readSources(v) {
@@ -68,12 +70,16 @@ function readBalance(v) {
   if (!status) return null;
   const basis = clean(v.basis, LIMITS.label);
   const note = clean(v.note, LIMITS.note);
+  const details = typeof v.details === "string" ? v.details.trim().slice(0, 1800) : "";
+  const sources = sourceReferences(v.sources);
   const inputs = readShares(v.inputs);
   const outputs = readShares(v.outputs);
   return {
     status,
     ...(basis ? { basis } : {}),
     ...(note ? { note } : {}),
+    ...(details ? { details } : {}),
+    ...(sources.length ? { sources } : {}),
     ...(inputs && outputs ? { inputs, outputs } : {}),
   };
 }
@@ -136,6 +142,7 @@ function readGraphSlice(raw) {
     name: clean(g.name, LIMITS.name),
     selection,
     selectedLabel: clean(g.selectedLabel, LIMITS.label) || null,
+    selectedId: clean(g.selectedId, 300) || null,
     selected: readProductContext(g.selected),
     products,
     transformations,
@@ -221,29 +228,31 @@ function findNode(slice, name) {
 }
 
 /** Узел графа и его соседи: из чего его делают и что делают из него. */
+function describeTransformation(t) {
+  return {
+    transformation: t.label,
+    inputs: t.inputs,
+    outputs: t.outputs,
+    balance: t.balance ?? "не считался",
+  };
+}
+
 function graphNode(slice, name) {
   const found = findProducts(slice, name);
   if (!found.length) {
-    // Не продукт — может быть, преобразование: «Оксимирование циклогексанона»
-    // модель искала здесь и слышала «на графе нет» (20.11).
     const ts = findTransformations(slice, name);
     if (!ts.length) return { found: false };
     return {
       found: true,
       kind: "transformation",
-      transformations: ts.slice(0, 5).map((t) => ({
-        transformation: t.label,
-        inputs: t.inputs,
-        outputs: t.outputs,
-        balance: t.balance ?? "не считался",
-      })),
+      transformations: ts.slice(0, 5).map(describeTransformation),
     };
   }
   const labels = new Set(found.map((p) => lower(p.label)));
   const has = (list) => list.some((x) => labels.has(lower(x)));
   const made = slice.transformations.filter((t) => has(t.outputs));
   const used = slice.transformations.filter((t) => has(t.inputs));
-  const brief = (t) => ({ transformation: t.label, inputs: t.inputs, outputs: t.outputs });
+  const brief = (t) => ({ transformation: t.label, inputs: t.inputs, outputs: t.outputs, ...(t.balance ? { balanceStatus: t.balance.status } : {}) });
   const alts = slice.alternatives.filter((a) => a.of.some((x) => labels.has(lower(x))));
   return {
     found: true,
@@ -259,4 +268,4 @@ function graphNode(slice, name) {
   };
 }
 
-module.exports = { readGraphSlice, findProducts, findTransformations, findAlternatives, findNode, graphNode, chainEnds, LIMITS };
+module.exports = { readGraphSlice, findProducts, findTransformations, findAlternatives, findNode, graphNode, describeTransformation, chainEnds, LIMITS };
