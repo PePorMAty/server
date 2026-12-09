@@ -25,8 +25,8 @@ function sourceReferences(raw, limit = 5) {
   return [...found.values()];
 }
 
-function sourceFootnotes(raw, heading) {
-  const links = sourceReferences(raw).map(({ title, url }) => {
+function sourceFootnotes(raw, heading, limit) {
+  const links = sourceReferences(raw, limit).map(({ title, url }) => {
     const label = title.replace(/[\\`*_\[\]{}()#<>!|&]/g, "\\$&");
     return `- [${label}](<${url}>)`;
   });
