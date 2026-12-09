@@ -51,6 +51,31 @@ const { readKinds, runTool, PROPOSAL_KINDS } = require("../routes/chat/tools");
 const { chatSystemPrompt, graphContextText } = require("../routes/chat/prompt");
 const { addDoc, addSection, backends } = require("./helpers/sources");
 
+test("чат получает подтверждения отдельных фактов из карточки преобразования", async () => {
+  const source = { documentId: 17, sectionId: 60, title: "ИТС 31 · Сырьё", pages: "стр. 33–51", pdfPage: 34 };
+  const graph = readGraphSlice({
+    products: [{ id: "raw", label: "Метионин" }], selectedId: "step",
+    transformations: [{ id: "step", label: "Подготовка сырья", inputs: ["Метионин"], outputs: ["Смесь"], processFacts: [
+      { kind: "input", statement: "Метионин указан как сырьё", status: "confirmed", source, excerpt: "Выдержка из ИТС" },
+      { kind: "byproduct", statement: "Выход побочного продукта", status: "confirmed", source: { ...source, sectionId: "../settings" }, excerpt: "Данных пока мало" },
+    ] }],
+  });
+  const out = await runTool("graph_node", { name: "Подготовка сырья" }, { slice: graph, mode: "info" });
+  const evidence = out.result.transformations[0].processEvidence;
+  assert.deepEqual(evidence.counts, { confirmed: 1, partial: 0, pending: 1 });
+  assert.equal(evidence.facts[0].excerpt, "Выдержка из ИТС");
+  assert.equal(evidence.facts[1].status, "pending");
+  assert.deepEqual(out.sources, [{ title: source.title, url: "local-sources/documents/17/file?section=60#page=34" }]);
+  const related = await runTool("related_facts", { nodeId: "raw", direction: "down" }, { slice: graph, mode: "info" });
+  assert.deepEqual(related.result.graph.steps[0].processEvidence, evidence);
+  calls = [];
+  replies = [{ content: "Сырьё подтверждено по карточке. Выход побочного продукта требует проверки." }];
+  const { done } = await chat("Почему этот шаг частично подтверждён?", { mode: "info", slice: graph });
+  assert.match(done.reply, /local-sources\/documents\/17\/file\?section=60#page=34/);
+  assert.doesNotMatch(calls[0].messages.at(-1).content, /\.\.\/settings/);
+  assert.deepEqual(done.proposals, []);
+});
+
 const slice = readGraphSlice({
   name: "Фенол",
   products: [

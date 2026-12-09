@@ -1,5 +1,6 @@
 const { LIMITS, findProducts } = require("./graphSlice");
 const { sourceReferences } = require("./citations");
+const { processEvidenceSources } = require("./processEvidence");
 const sourcesDb = require("../../db/sourcesDb");
 
 const STEPS_PER_PAGE = 4;
@@ -91,6 +92,7 @@ async function relatedFacts(args, ctx) {
     transformation: t.label,
     inputs: namesAt(t, "inputIds", "inputs"),
     outputs: namesAt(t, "outputIds", "outputs"),
+    ...(t.processEvidence ? { processEvidence: t.processEvidence } : {}),
     ...(t.balance?.sources?.length ? { balanceSources: t.balance.sources } : {}),
   }));
 
@@ -104,7 +106,7 @@ async function relatedFacts(args, ctx) {
       its: { status: its.status, excerpts, limited: Boolean(its.limited) },
       nextPage: neighbors.length > stepEnd || its.excerpts.length > excerptEnd ? page + 1 : null,
     },
-    sources: [...excerpts.map((item) => item.source), ...steps.flatMap((step) => step.balanceSources ?? [])],
+    sources: [...steps.flatMap(processEvidenceSources), ...excerpts.map((item) => item.source), ...steps.flatMap((step) => step.balanceSources ?? [])],
     summary: `связанные факты «${label}», стр. ${page}: шагов ${steps.length}, выдержек ИТС ${excerpts.length}`,
   };
 }
