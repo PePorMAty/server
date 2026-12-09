@@ -199,6 +199,7 @@ async function runChat(
     : "";
   const pre = await prefetchContext(slice, task || message, { runTool, ctx });
   const referenceSources = [...pre.sources];
+  let relatedFactsRead = Boolean(pre.facts.relatedFacts);
   const data = JSON.stringify({ graph: graphContextText(slice), reference: pre.facts });
   const request = task
     ? `ИСХОДНОЕ ПОРУЧЕНИЕ ПОЛЬЗОВАТЕЛЯ\n${task}\n\nИТОГ АВТОПИЛОТА\n${message}`
@@ -270,7 +271,7 @@ async function runChat(
       if (!reply) reply = "Не удалось подготовить ответ. Попробуйте уточнить вопрос.";
       const done = {
         type: "done",
-        reply: reply + sourceFootnotes(referenceSources, "Источники из графа и базы") + sourceFootnotes(webSources, "Источники веб-поиска"),
+        reply: reply + sourceFootnotes(referenceSources, "Источники из графа и базы", relatedFactsRead ? 12 : 5) + sourceFootnotes(webSources, "Источники веб-поиска"),
         proposals,
         tools,
         usage,
@@ -299,6 +300,7 @@ async function runChat(
       }
       if (name === "search_web" && out.result.sources?.length) webSources = out.result.sources;
       else if (out.sources?.length) referenceSources.unshift(...out.sources);
+      if (name === "related_facts" && !out.result.error) relatedFactsRead = true;
       // Инструменты, которые сами спрашивают модель (check_steps), — в счётчик.
       usage.requests += out.requests ?? 0;
       const step = { name, args, summary: out.summary };

@@ -86,7 +86,12 @@ function readBalance(v) {
 
 function readGraphSlice(raw) {
   const g = raw && typeof raw === "object" ? raw : {};
-  const products = (Array.isArray(g.products) ? g.products : [])
+  const rawProducts = Array.isArray(g.products) ? g.products : [];
+  const rawTransformations = Array.isArray(g.transformations) ? g.transformations : [];
+  let graphTruncated = g.graphTruncated === true || rawProducts.length > LIMITS.products || rawTransformations.length > LIMITS.transformations;
+  // Старый клиент не сообщал, что обрезал граф ровно по лимиту.
+  if (typeof g.graphTruncated !== "boolean" && (rawProducts.length === LIMITS.products || rawTransformations.length === LIMITS.transformations)) graphTruncated = true;
+  const products = rawProducts
     .map((p) => {
       const sources = readSources(p?.sources);
       return {
@@ -102,15 +107,20 @@ function readGraphSlice(raw) {
   // с найденным у каждого не должен раздувать запрос.
   let withSources = 0;
   for (const p of products) if (p.sources && ++withSources > LIMITS.withSources) delete p.sources;
-  const list = (v) => (Array.isArray(v) ? v.map((x) => clean(x, LIMITS.label)).filter(Boolean).slice(0, LIMITS.ends) : []);
-  const transformations = (Array.isArray(g.transformations) ? g.transformations : [])
+  const list = (v, max = LIMITS.label) => (Array.isArray(v) ? v.map((x) => clean(x, max)).filter(Boolean).slice(0, LIMITS.ends) : []);
+  const transformations = rawTransformations
     .map((t) => {
       const balance = readBalance(t?.balance);
+      for (const ends of [t?.inputs, t?.outputs, t?.inputIds, t?.outputIds]) {
+        if (Array.isArray(ends) && ends.length > LIMITS.ends) graphTruncated = true;
+      }
       return {
         id: clean(t?.id, 300),
         label: clean(t?.label, LIMITS.label),
         inputs: list(t?.inputs),
         outputs: list(t?.outputs),
+        ...(Array.isArray(t?.inputIds) ? { inputIds: list(t.inputIds, 300) } : {}),
+        ...(Array.isArray(t?.outputIds) ? { outputIds: list(t.outputIds, 300) } : {}),
         ...(balance ? { balance } : {}),
       };
     })
@@ -140,6 +150,7 @@ function readGraphSlice(raw) {
     .slice(0, LIMITS.selection);
   return {
     name: clean(g.name, LIMITS.name),
+    graphTruncated,
     selection,
     selectedLabel: clean(g.selectedLabel, LIMITS.label) || null,
     selectedId: clean(g.selectedId, 300) || null,

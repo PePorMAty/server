@@ -14,6 +14,7 @@
 
 const { graphNode, findProducts, describeTransformation } = require("./graphSlice");
 const { mentionedNodes } = require("./mentions");
+const { relatedQuestion } = require("./relatedFacts");
 
 const { sourceReferences } = require("./citations");
 
@@ -40,11 +41,23 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
     ? slice.transformations.find((t) => t.id === slice.selectedId)
     : !slice.selected && slice.transformations.find((t) => t.label === slice.selectedLabel);
 
+  if (runTool && ctx?.mode === "info") {
+    const args = relatedQuestion(slice, found.products, message);
+    if (args) {
+      const out = await runTool("related_facts", args, ctx);
+      if (!out.result.error) {
+        facts.relatedFacts = out.result;
+        sources.push(...out.sources);
+        steps.push({ name: "related_facts", args, summary: `справка: ${out.summary}` });
+      }
+    }
+  }
+
   // Узлы графа: выбранный и упомянутые продукты — с соседями.
   const productNames = [
     ...(slice.selectedLabel && !selectedTransformation ? [slice.selectedLabel] : []),
     ...found.products.map((p) => p.label),
-  ].filter((n, i, all) => all.indexOf(n) === i);
+  ].filter((n, i, all) => all.indexOf(n) === i && n !== facts.relatedFacts?.product.label);
   const nodes = productNames.map((name) => openGraphNode(slice, name)).filter((n) => n.found);
   if (nodes.length) {
     facts.graphNodes = nodes;

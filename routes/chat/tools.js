@@ -29,6 +29,7 @@ const { sourcesStoreKind } = require("../../db/sourcesDb");
 const { isProviderLimitError } = require("../../services/providerBudget");
 const { findProducts, findTransformations, findAlternatives, findNode } = require("./graphSlice");
 const { openGraphNode, graphSources } = require("./context");
+const { relatedFacts } = require("./relatedFacts");
 const { TOPICS, REGIONS, CURRENCIES } = require("./webLookup");
 
 const DIRECTION = { up: "вверх — из чего его делают", down: "вниз — что из него делают" };
@@ -66,7 +67,7 @@ const PROPOSAL_KINDS = Object.values(PROPOSAL_TOOLS);
 const DEFAULT_KINDS = ["step", "show"];
 const INFO_TOOLS = new Set([
   "audit_graph", "chain_balance", "compare_routes", "gisp_check", "find_route",
-  "product_card", "search_sources", "graph_node", "search_web",
+  "product_card", "search_sources", "graph_node", "search_web", "related_facts",
 ]);
 
 /** Виды карточек из запроса клиента: знакомые серверу, без повторов. */
@@ -137,6 +138,17 @@ const TOOLS = [
       direction: { type: "string", enum: ["up", "down"], description: "С product: up — где его получают, down — где он сырьё" },
     },
     ["query"],
+  ),
+  fn(
+    "related_facts",
+    "Ближайшие шаги открытого графа и отдельные выдержки из ИТС о продукте. Если в справке уже есть relatedFacts, продолжи с её nextPage, когда нужны ещё данные.",
+    {
+      nodeId: { type: "string", description: "Идентификатор продукта на открытом графе, если известен" },
+      product: { type: "string", description: "Название продукта на графе, если нет идентификатора" },
+      direction: { type: "string", enum: ["up", "down"], description: "up — как получают продукт, down — что из него делают" },
+      page: { type: "integer", description: "Страница результата. По умолчанию 1, далее значение nextPage" },
+    },
+    ["direction"],
   ),
   fn(
     "graph_node",
@@ -339,7 +351,7 @@ const TOOLS = [
 
 function canRunTool(name, kinds, mode) {
   if (mode === "info") return INFO_TOOLS.has(name);
-  return name !== "search_web" && (!Object.hasOwn(PROPOSAL_TOOLS, name) || kinds.includes(PROPOSAL_TOOLS[name]));
+  return name !== "search_web" && name !== "related_facts" && (!Object.hasOwn(PROPOSAL_TOOLS, name) || kinds.includes(PROPOSAL_TOOLS[name]));
 }
 
 function toolsFor(kinds, mode) {
@@ -443,6 +455,7 @@ async function runTool(name, args, ctx) {
     const { requests, ...result } = await lookup({ nodeId, topic, region, currency }, ctx);
     return { requests, result, summary: result.error ? "поиск в интернете — сведений нет" : `поиск в интернете: источников ${result.sources.length}` };
   }
+  if (name === "related_facts") return relatedFacts(a, ctx);
   const why = str(a.why, 500);
 
   if (name === "graph_node") {

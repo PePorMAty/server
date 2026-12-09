@@ -985,3 +985,78 @@ test("информационный чат прикладывает реальн�
   assert.ok(done.reply.includes(String.raw`[ИТС 31 · Раздел о метионине \(стр. 33–51\)]`));
   assert.equal((done.reply.match(/local-sources\/documents\/17\/file/g) || []).length, 1);
 });
+
+test("связанные факты: чат получает соседей до ответа, затем запрашивает следующую страницу", async (t) => {
+  t.mock.method(require("../db/sourcesDb"), "sourcesStoreKind", () => "pg");
+  t.mock.method(require("../routes/knowledge/chunks"), "chunksReady", async () => true);
+  const search = t.mock.method(require("../routes/knowledge/search"), "searchSections", async () => [
+    { docTitle: "ИТС 31", title: "Раздел о метионине", pages: "стр. 33–51", url: "local-sources/documents/17/file?section=60#page=34", excerpt: "Метионин используют в справочном процессе." },
+  ]);
+  const graph = readGraphSlice({
+    products: [{ id: "met", label: "Метионин" }, { id: "other", label: "Метионин" }],
+    selectedId: "met",
+    graphTruncated: true,
+    transformations: [
+      { id: "unrelated", label: "Другой узел", inputIds: ["other"], inputs: ["Метионин"], outputs: ["Другой продукт"] },
+      ...Array.from({ length: 5 }, (_, i) => ({ id: `t${i}`, label: `Процесс ${i}`, inputIds: ["met"], inputs: ["Метионин"], outputs: [`Продукт ${i}`] })),
+    ],
+    alternatives: [{ id: "alt", label: "Непринятая альтернатива", of: ["Метионин"], direction: "down" }],
+  });
+  calls = [];
+  replies = [
+    { calls: [["related_facts", { nodeId: "met", direction: "down", page: 2 }]] },
+    { content: "В открытом графе пять преобразований. В ИТС есть дополнительный процесс." },
+  ];
+  const done = await runChat({ message: "Что делают из метионина?", history: [], slice: graph, mode: "info" }, () => {}, { conn: {} });
+  const first = JSON.parse(calls[0].messages.at(-1).content.split("\n")[1]).reference.relatedFacts;
+  assert.equal(first.direction, "down");
+  assert.deepEqual(first.graph.steps.map(({ id }) => id), ["t0", "t1", "t2", "t3"]);
+  assert.equal(first.graph.totalInSlice, 5);
+  assert.equal(first.graph.sliceTruncated, true);
+  assert.equal(first.nextPage, 2);
+  assert.equal(first.its.excerpts[0].excerpt, "Метионин используют в справочном процессе.");
+  const next = JSON.parse(calls[1].messages.at(-1).content);
+  assert.deepEqual(next.graph.steps.map(({ id }) => id), ["t4"]);
+  assert.equal(next.nextPage, null);
+  assert.deepEqual(search.mock.calls.map(({ arguments: [, query, options] }) => [query, options.product, options.direction]), [["Метионин", "Метионин", "down"]]);
+  assert.match(done.reply, /\]\(<local-sources\/documents\/17\/file\?section=60#page=34>\)/);
+  assert.deepEqual(done.proposals, []);
+});
+
+test("связанные факты: отдельно показывают ИТС, если на графе нет продолжения", async (t) => {
+  t.mock.method(require("../db/sourcesDb"), "sourcesStoreKind", () => "pg");
+  t.mock.method(require("../routes/knowledge/chunks"), "chunksReady", async () => true);
+  t.mock.method(require("../routes/knowledge/search"), "searchSections", async () => [
+    { docTitle: "ИТС 31", title: "Раздел", pages: "стр. 33–51", url: "local-sources/documents/17/file?section=60#page=34", excerpt: "Выдержка ИТС." },
+  ]);
+  const graph = readGraphSlice({ products: [{ id: "met", label: "Метионин" }], transformations: [
+    { id: "t", label: "Получение метионина", inputs: ["Сырьё"], outputs: ["Метионин"] },
+  ] });
+  const ctx = { slice: graph, mode: "info", conn: {} };
+  const down = await runTool("related_facts", { nodeId: "met", direction: "down" }, ctx);
+  assert.deepEqual(down.result.graph.steps, []);
+  assert.equal(down.result.its.excerpts.length, 1);
+  assert.match((await runTool("related_facts", { nodeId: "outside", direction: "up" }, ctx)).result.error, /Продукт не найден/);
+  const up = await runTool("related_facts", { nodeId: "met", direction: "up" }, { ...ctx, conn: null });
+  assert.deepEqual(up.result.graph.steps.map(({ id }) => id), ["t"]);
+  assert.equal(up.result.its.status, "unavailable");
+});
+
+test("связанные факты: выдача ИТС листается без повторного чтения и сообщает о лимите", async (t) => {
+  t.mock.method(require("../db/sourcesDb"), "sourcesStoreKind", () => "pg");
+  t.mock.method(require("../routes/knowledge/chunks"), "chunksReady", async () => true);
+  const search = t.mock.method(require("../routes/knowledge/search"), "searchSections", async () =>
+    Array.from({ length: 13 }, (_, i) => ({
+      docTitle: "ИТС 31", title: `Раздел ${i + 1}`, pages: "стр. 33–51", url: `local-sources/documents/17/file?section=${i + 1}#page=34`, excerpt: `Выдержка ${i + 1}`,
+    })),
+  );
+  const ctx = { slice: readGraphSlice({ products: [{ id: "met", label: "Метионин" }] }), mode: "info", conn: {} };
+  const args = { product: "Метионин", direction: "down" };
+  const first = await runTool("related_facts", args, ctx);
+  const second = await runTool("related_facts", { ...args, page: first.result.nextPage }, ctx);
+  const last = await runTool("related_facts", { ...args, page: 4 }, ctx);
+  assert.deepEqual(second.result.its.excerpts.map(({ excerpt }) => excerpt), ["Выдержка 4", "Выдержка 5", "Выдержка 6"]);
+  assert.equal(last.result.its.limited, true);
+  assert.equal(last.result.nextPage, null);
+  assert.equal(search.mock.callCount(), 1);
+});
