@@ -17,12 +17,15 @@ const { mentionedNodes } = require("./mentions");
 const { relatedQuestion } = require("./relatedFacts");
 
 const { sourceReferences } = require("./citations");
+const { processEvidenceSources } = require("./processEvidence");
 
 function graphSources(node) {
+  const recorded = (node.transformations ?? []).flatMap(processEvidenceSources);
   return sourceReferences([
+    ...recorded,
     ...(node.transformations ?? []).flatMap((t) => t.balance?.sources ?? []),
     ...Object.values(node.foundSources ?? {}).flatMap(({ up, down }) => [...(up?.refs ?? []), ...(down?.refs ?? [])]),
-  ]);
+  ], recorded.length ? 12 : 5);
 }
 
 /** Карточек знаний в справке — не больше: каждая — сотни токенов. */

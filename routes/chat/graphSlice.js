@@ -30,6 +30,7 @@
 const { readProductContext } = require("../shared/productContext");
 const { mentions } = require("./mentions");
 const { sourceReferences } = require("./citations");
+const { readProcessEvidence } = require("./processEvidence");
 const { productKeys } = require("../local-sources/utils/store");
 
 const LIMITS = { products: 600, transformations: 400, alternatives: 200, recent: 10, label: 200, ends: 20, name: 200, titles: 5, note: 600, withSources: 80, selection: 60 };
@@ -111,6 +112,7 @@ function readGraphSlice(raw) {
   const transformations = rawTransformations
     .map((t) => {
       const balance = readBalance(t?.balance);
+      const processEvidence = readProcessEvidence(t?.processFacts);
       for (const ends of [t?.inputs, t?.outputs, t?.inputIds, t?.outputIds]) {
         if (Array.isArray(ends) && ends.length > LIMITS.ends) graphTruncated = true;
       }
@@ -122,6 +124,7 @@ function readGraphSlice(raw) {
         ...(Array.isArray(t?.inputIds) ? { inputIds: list(t.inputIds, 300) } : {}),
         ...(Array.isArray(t?.outputIds) ? { outputIds: list(t.outputIds, 300) } : {}),
         ...(balance ? { balance } : {}),
+        ...(processEvidence ? { processEvidence } : {}),
       };
     })
     .filter((t) => t.id && t.label)
@@ -245,6 +248,7 @@ function describeTransformation(t) {
     inputs: t.inputs,
     outputs: t.outputs,
     balance: t.balance ?? "не считался",
+    ...(t.processEvidence ? { processEvidence: t.processEvidence } : {}),
   };
 }
 
