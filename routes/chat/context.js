@@ -30,6 +30,7 @@ function graphSources(node) {
 
 /** Карточек знаний в справке — не больше: каждая — сотни токенов. */
 const MAX_CARDS = 2;
+const GISP_QUESTION = /гисп|\bgisp\b|реестр\S*\s+российск|производител|(?:где|кто)\s+[^?.!]{0,65}(?:производ|выпуска)|(?:завод|предприяти)\S*\s+[^?.!]{0,32}(?:производ|выпуска)/iu;
 
 /**
  * @returns {{ facts: object, steps: { name, args, summary }[], sources: { title, url }[] }} facts — для
@@ -43,6 +44,23 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
   const selectedTransformation = slice.selectedId
     ? slice.transformations.find((t) => t.id === slice.selectedId)
     : !slice.selected && slice.transformations.find((t) => t.label === slice.selectedLabel);
+
+  if (runTool && ctx && GISP_QUESTION.test(message)) {
+    const selected = slice.products.find((p) => p.id === slice.selectedId);
+    const products = (found.products.length ? found.products : selected ? [selected] : []).slice(0, 5).map((p) => p.label);
+    if (products.length) {
+      const args = { products };
+      try {
+        const out = await runTool("gisp_check", args, ctx);
+        facts.gisp = out.result;
+        sources.push(...(out.sources ?? []));
+        steps.push({ name: "gisp_check", args, summary: `справка: ${out.summary}` });
+      } catch {
+        ctx.signal?.throwIfAborted();
+        facts.gisp = { ready: false, reason: "Не удалось прочитать данные реестра." };
+      }
+    }
+  }
 
   if (runTool && ctx?.mode === "info") {
     const args = relatedQuestion(slice, found.products, message);

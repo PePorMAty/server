@@ -109,7 +109,7 @@ const TOOLS = [
   ),
   fn(
     "gisp_check",
-    "Проверить продукты по реестру российской промышленной продукции (ГИСП, без модели): что производится в России, сколько производителей и регионов, чего в реестре нет. Без списка — выделенные на графе, а нет их — все продукты графа.",
+    "Проверить продукты по выгрузке ГИСП: производители, регионы учёта, номера и статус записей. Для подробностей укажи до пяти продуктов. Без списка — выбранные продукты или продукты среза графа.",
     { products: { type: "array", items: { type: "string" }, description: "Необязательно: названия продуктов" } },
     [],
   ),
@@ -707,12 +707,17 @@ async function runTool(name, args, ctx) {
   if (name === "gisp_check") {
     const { gispCheck } = require("./analysis");
     let names = (Array.isArray(a.products) ? a.products : []).map((x) => str(x)).filter(Boolean);
-    if (!names.length) names = (ctx.slice.selection?.length > 1 ? ctx.slice.selection.filter((x) => x.kind === "product") : ctx.slice.products).map((p) => p.label);
-    names = [...new Set(names)].slice(0, 200);
-    const r = gispCheck(names);
+    const explicitNames = names.length > 0;
+    const selection = ctx.slice.selection?.filter((x) => x.kind === "product") ?? [];
+    const selected = ctx.slice.products.find((p) => p.id === ctx.slice.selectedId);
+    if (!names.length) names = (selection.length ? selection : selected ? [selected] : ctx.slice.products).map((p) => p.label);
+    names = [...new Set(names)];
+    const limited = names.length > 200 || (!explicitNames && !selection.length && !selected && ctx.slice.graphTruncated);
+    const r = await gispCheck(names.slice(0, 200), { signal: ctx.signal });
     return {
-      result: r,
+      result: limited ? { ...r, coverage: "Проверена только часть продуктов. Для подробностей укажи нужные названия." } : r,
       summary: r.ready ? `ГИСП: в реестре ${r.found.length} из ${r.checked}` : "ГИСП — база не подключена",
+      ...(r.ready ? { sources: [{ title: "Реестр российской промышленной продукции (ГИСП)", url: "https://gisp.gov.ru/pp719v2/pub/prod/" }] } : {}),
     };
   }
 

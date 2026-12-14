@@ -204,22 +204,34 @@ function compareRoutes(slice, product, direction, card = null) {
 // ---------- ГИСП ----------
 
 /** Есть ли продукты в реестре российской продукции (ГИСП): без модели. */
-function gispCheck(names) {
+async function gispCheck(names, { signal } = {}) {
   const { lookupProduct, status } = require("../industry/utils/store");
   const info = status();
-  if (!info.ready) return { ready: false, reason: info.reason };
+  if (!info.ready) return { ready: false, reason: "Выгрузка ГИСП недоступна." };
   const found = [];
   const notFound = [];
-  for (const name of names) {
+  for (const [index, name] of names.entries()) {
+    signal?.throwIfAborted();
+    if (index > 0 && index % 10 === 0) await new Promise((resolve) => setImmediate(resolve));
     const r = lookupProduct(name);
     if (r.found) {
+      const producers = r.producers ?? [];
+      const details = names.length <= 5 ? producers.slice(0, 10).map((entry) => ({
+        name: entry.producer,
+        region: entry.region,
+        regionFromInn: entry.regionFromInn,
+        status: entry.status,
+        registryNumber: entry.regNumber,
+        registeredProduct: entry.product,
+      })) : [];
       found.push({
         product: name,
         entries: r.entryCount,
         producers: r.producerCount,
         regions: r.regionCount,
         ...(r.okpd2 ? { okpd2: typeof r.okpd2 === "object" ? r.okpd2.code ?? null : r.okpd2 } : {}),
-        ...(r.producers?.length ? { examples: r.producers.slice(0, 3).map((x) => x.name ?? x.shortName ?? String(x)) } : {}),
+        activeProducers: producers.filter((entry) => entry.status === "active").length,
+        ...(details.length ? { producerDetails: details } : {}),
       });
     } else notFound.push(name);
   }

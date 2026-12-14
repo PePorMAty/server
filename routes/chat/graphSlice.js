@@ -139,6 +139,12 @@ function readGraphSlice(raw) {
     }))
     .filter((a) => a.id && a.label)
     .slice(0, LIMITS.alternatives);
+  if (Array.isArray(g.alternatives) && g.alternatives.length > LIMITS.alternatives) graphTruncated = true;
+  const sliceCounts = { products: products.length, transformations: transformations.length, alternatives: alternatives.length };
+  const totals = Object.keys(sliceCounts).every((key) => Number.isSafeInteger(g.totals?.[key]) && g.totals[key] >= sliceCounts[key])
+    ? { products: g.totals.products, transformations: g.totals.transformations, alternatives: g.totals.alternatives }
+    : null;
+  if (totals && Object.keys(sliceCounts).some((key) => totals[key] > sliceCounts[key])) graphTruncated = true;
   const recent = (Array.isArray(g.recent) ? g.recent : [])
     .map((r) => ({ title: clean(r?.title, 120), details: clean(r?.details, 400) }))
     .filter((r) => r.title)
@@ -154,6 +160,7 @@ function readGraphSlice(raw) {
   return {
     name: clean(g.name, LIMITS.name),
     graphTruncated,
+    totals,
     selection,
     selectedLabel: clean(g.selectedLabel, LIMITS.label) || null,
     selectedId: clean(g.selectedId, 300) || null,
