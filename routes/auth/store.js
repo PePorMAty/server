@@ -1,0 +1,145 @@
+const { SESSION_MS, hashToken, randomToken } = require("./security");
+const { PILOT_WORKSPACE } = require("../../db/graphScopes");
+const userView = (user) => ({ id: user.id, name: user.name, email: user.email, siteRole: user.site_role });
+
+async function transaction(pool, run) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await run(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function newRefresh(client, session) {
+  const refresh = randomToken();
+  await client.query("INSERT INTO app.auth_refresh_tokens (token_hash, session_id) VALUES ($1, $2)", [hashToken(refresh), session.id]);
+  return { ...session, refresh };
+}
+
+async function newSession(client, userId) {
+  const { rows: [session] } = await client.query(
+    "INSERT INTO app.auth_sessions (user_id, expires_at) VALUES ($1, $2) RETURNING id, user_id, expires_at",
+    [userId, new Date(Date.now() + SESSION_MS)],
+  );
+  return newRefresh(client, session);
+}
+
+async function inviteOf(db, token, email, forUpdate = false) {
+  const { rows: [invite] } = await db.query(
+    `SELECT i.graph_id, i.role FROM app.graph_invites i JOIN app.graphs g ON g.id = i.graph_id
+     JOIN app.graph_access a ON a.graph_id = i.graph_id AND a.user_id = i.invited_by AND a.role = 'owner'
+     JOIN app.users owner_user ON owner_user.id = i.invited_by AND owner_user.disabled_at IS NULL
+     WHERE i.token_hash = $1 AND i.email = $2 AND i.expires_at > now() AND i.accepted_at IS NULL
+       AND g.workspace_id = $3 AND g.deleted_at IS NULL${forUpdate ? " FOR UPDATE OF i" : ""}`,
+    [hashToken(token), email, PILOT_WORKSPACE],
+  );
+  return invite;
+}
+
+async function consumeInvite(db, token, invite, userId) {
+  await db.query(
+    "INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    [invite.graph_id, userId, invite.role],
+  );
+  await db.query("UPDATE app.graph_invites SET accepted_at = now() WHERE token_hash = $1", [hashToken(token)]);
+}
+
+function createAuthStore(pool) {
+  return {
+    async findUser(email) {
+      const { rows } = await pool.query("SELECT * FROM app.users WHERE email = $1 AND disabled_at IS NULL", [email]);
+      return rows[0];
+    },
+    async sessionUser(claims) {
+      const { rows: [user] } = await pool.query(
+        `SELECT u.id, u.name, u.email, u.site_role FROM app.auth_sessions s JOIN app.users u ON u.id = s.user_id
+         WHERE s.id = $1 AND s.user_id = $2 AND s.expires_at > now() AND s.revoked_at IS NULL AND u.disabled_at IS NULL`,
+        [claims.sid, claims.sub],
+      );
+      return user ? userView(user) : null;
+    },
+    async activeInvite(token, email) {
+      return Boolean(await inviteOf(pool, token, email));
+    },
+    async register({ token, email, name, passwordHash }) {
+      return transaction(pool, async (client) => {
+        const invite = await inviteOf(client, token, email, true);
+        if (!invite) return null;
+        const { rows: [user] } = await client.query(
+          `INSERT INTO app.users (email, name, password_hash) VALUES ($1, $2, $3)
+           ON CONFLICT (email) DO NOTHING RETURNING id, email, name, site_role`, [email, name, passwordHash],
+        );
+        if (!user) return null;
+        await consumeInvite(client, token, invite, user.id);
+        return { user: userView(user), session: await newSession(client, user.id) };
+      });
+    },
+    async login(user) {
+      return transaction(pool, async (client) => ({ user: userView(user), session: await newSession(client, user.id) }));
+    },
+    async refresh(token) {
+      return transaction(pool, async (client) => {
+        // Lock the session before re-reading the presented token. A concurrent
+        // rotation or logout must be visible before this request can issue anything.
+        const key = hashToken(token);
+        const { rows: [session] } = await client.query(
+          `SELECT s.id, s.user_id, s.expires_at, s.revoked_at, u.disabled_at, u.email, u.name, u.site_role
+           FROM app.auth_refresh_tokens t JOIN app.auth_sessions s ON s.id = t.session_id
+           JOIN app.users u ON u.id = s.user_id
+           WHERE t.token_hash = $1 FOR UPDATE OF s`, [key],
+        );
+        if (!session || session.revoked_at || session.disabled_at || new Date(session.expires_at) <= new Date()) return null;
+        const { rowCount } = await client.query(
+          "UPDATE app.auth_refresh_tokens SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL", [key],
+        );
+        if (rowCount === 0) {
+          await client.query("UPDATE app.auth_sessions SET revoked_at = now() WHERE id = $1", [session.id]);
+          return null;
+        }
+        return { user: userView({ ...session, id: session.user_id }), session: await newRefresh(client, session) };
+      });
+    },
+    async logout(claims, token) {
+      if (claims) await pool.query("UPDATE app.auth_sessions SET revoked_at = now() WHERE id = $1 AND user_id = $2", [claims.sid, claims.sub]);
+      else if (token) await pool.query(
+        `UPDATE app.auth_sessions s SET revoked_at = now() FROM app.auth_refresh_tokens t
+         WHERE s.id = t.session_id AND t.token_hash = $1`, [hashToken(token)],
+      );
+    },
+    async issueInvite({ graphId, email, role, actor }) {
+      const token = randomToken();
+      const { rowCount } = await pool.query(
+        `INSERT INTO app.graph_invites (token_hash, graph_id, email, role, invited_by, expires_at)
+         SELECT $1, g.id, $3, $4, $5, now() + interval '3 days' FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id
+         WHERE g.id = $2 AND g.workspace_id = $6 AND g.deleted_at IS NULL AND a.user_id = $5 AND a.role = 'owner'`,
+        [hashToken(token), graphId, email, role, actor, PILOT_WORKSPACE],
+      );
+      return rowCount ? token : null;
+    },
+    async acceptInvite(token, user) {
+      return transaction(pool, async (client) => {
+        const invite = await inviteOf(client, token, user.email, true);
+        if (!invite) return false;
+        await consumeInvite(client, token, invite, user.id);
+        return true;
+      });
+    },
+    async graphRole(graphId, userId) {
+      const { rows } = await pool.query(
+        `SELECT a.role FROM app.graph_access a JOIN app.graphs g ON g.id = a.graph_id
+         WHERE a.graph_id = $1 AND a.user_id = $2 AND g.workspace_id = $3 AND g.deleted_at IS NULL`,
+        [graphId, userId, PILOT_WORKSPACE],
+      );
+      return rows[0]?.role ?? null;
+    },
+  };
+}
+
+module.exports = { createAuthStore, transaction };

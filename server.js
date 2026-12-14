@@ -26,6 +26,8 @@ const localSourcesRoutes = require("./routes/local-sources/local-sources");
 const materialBalanceRoutes = require("./routes/material-balance/material-balance");
 const knowledgeRoutes = require("./routes/knowledge/knowledge");
 const chatRoutes = require("./routes/chat/chat");
+const { createPilotAuth } = require("./routes/auth/auth");
+const { configFromEnv } = require("./routes/auth/security");
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -60,6 +62,10 @@ app.use((req, res, next) => {
   next();
 });
 
+const authConfig = configFromEnv();
+const pilotAuth = createPilotAuth({ config: authConfig, pool: authConfig ? require("./db/pool").getPool() : null });
+app.use("/api/auth", express.json({ limit: "16kb" }), pilotAuth.router);
+app.use("/api/graph-files/:id", pilotAuth.guardGraph);
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 

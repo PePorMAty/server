@@ -20,7 +20,7 @@
 const express = require("express");
 
 const { resolveGraph } = require("./utils");
-const { getStore } = require("./store");
+const { requestStore } = require("./store");
 
 const router = express.Router();
 
@@ -66,7 +66,7 @@ router.get("/:id/product-ids", async (req, res) => {
   try {
     const fileName = await resolveGraph(req, res);
     if (!fileName) return;
-    res.json({ success: true, data: await getStore().getProductIds(fileName) });
+    res.json({ success: true, data: await requestStore(req).getProductIds(fileName) });
   } catch (e) {
     console.error("List product ids error:", e);
     res.status(500).json({ error: "Failed to read product ids" });
@@ -94,7 +94,7 @@ router.put("/:id/product-ids", async (req, res) => {
         if (entry) changes.push([id, entry]);
       }
     }
-    await getStore().putProductIds(fileName, changes);
+    await requestStore(req).putProductIds(fileName, changes);
 
     res.json({ success: true });
   } catch (e) {

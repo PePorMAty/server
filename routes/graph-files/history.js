@@ -14,7 +14,7 @@
 const express = require("express");
 
 const { resolveGraph } = require("./utils");
-const { getStore } = require("./store");
+const { requestStore } = require("./store");
 
 const router = express.Router();
 
@@ -88,7 +88,7 @@ router.get("/:id/history", async (req, res) => {
         ? Math.min(rawLimit, LIMIT)
         : LIMIT;
 
-    res.json({ success: true, data: await getStore().listHistory(fileName, limit) });
+    res.json({ success: true, data: await requestStore(req).listHistory(fileName, limit) });
   } catch (e) {
     console.error("Read history error:", e);
     res.status(500).json({ error: "Failed to read history" });
@@ -124,7 +124,7 @@ router.post("/:id/history", async (req, res) => {
 
     // Пачка приходит в порядке событий, хранилище отдаёт свежие вперёд и
     // держит не больше LIMIT записей.
-    const entries = await getStore().appendHistory(fileName, normalized, { actor: req.actor ?? null });
+    const entries = await requestStore(req).appendHistory(fileName, normalized, { actor: req.actor ?? null });
 
     res.status(201).json({ success: true, added: normalized.length, data: entries });
   } catch (e) {
@@ -138,7 +138,7 @@ router.delete("/:id/history", async (req, res) => {
     const fileName = await resolveGraph(req, res);
     if (!fileName) return;
 
-    await getStore().clearHistory(fileName);
+    await requestStore(req).clearHistory(fileName);
     res.status(204).end();
   } catch (e) {
     console.error("Clear history error:", e);

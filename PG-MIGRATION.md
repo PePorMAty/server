@@ -866,6 +866,8 @@ pm2 logs --lines 50 --nostream | grep "Источники"  # «PostgreSQL (сх
 
 ### Этап 5а. Пользователи и вход по JWT (3–4 дня)
 
+Первый закрытый пилот использует [миграцию 005](db/migrations/005_pilot_auth.sql) и ручную выдачу приглашений. Порядок включения описан в [README](README.md#запуск-закрытого-пилота). Схема ниже относится к общему плану, включая функции почты и учёт запросов к модели.
+
 ```sql
 CREATE TABLE app.users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

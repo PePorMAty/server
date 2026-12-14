@@ -23,6 +23,7 @@ const { productKey } = require("../local-sources/utils/query");
 const { identify } = require("../industry/utils/synonyms");
 const { savedCodes } = require("../industry/utils/modelCodes");
 const { marks } = require("../../db/sql");
+const { LIBRARY_WORKSPACE } = require("../../db/graphScopes");
 const { indexReady } = require("./graphIndex");
 const { splitProductList } = require("../step/utils/productList");
 
@@ -165,9 +166,9 @@ async function productCard(conn, name, { pool = null, includeBalances = true } =
       await pool.query(
         `SELECT n.graph_id, g.name, n.node_id, n.label FROM app.graph_nodes n
          JOIN app.graphs g ON g.id = n.graph_id AND g.deleted_at IS NULL
-         WHERE n.type = 'product' AND n.keys && $1::text[]
+         WHERE g.workspace_id = $2 AND n.type = 'product' AND n.keys && $1::text[]
          ORDER BY g.updated_at DESC, n.graph_id, n.label`,
-        [keys],
+        [keys, LIBRARY_WORKSPACE],
       )
     ).rows;
     const byGraph = new Map();
@@ -186,9 +187,9 @@ async function productCard(conn, name, { pool = null, includeBalances = true } =
                 n.in_keys && $1::text[] AS as_input, n.out_keys && $1::text[] AS as_output
          FROM app.graph_nodes n
          JOIN app.graphs g ON g.id = n.graph_id AND g.deleted_at IS NULL
-         WHERE n.type = 'transformation' AND (n.in_keys && $1::text[] OR n.out_keys && $1::text[])
+         WHERE g.workspace_id = $2 AND n.type = 'transformation' AND (n.in_keys && $1::text[] OR n.out_keys && $1::text[])
          ORDER BY g.updated_at DESC, n.label`,
-        [keys],
+        [keys, LIBRARY_WORKSPACE],
       )
     ).rows;
     const seen = new Map();

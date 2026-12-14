@@ -1,0 +1,153 @@
+const express = require("express");
+const { PILOT_ID, PILOT_WORKSPACE } = require("../../db/graphScopes");
+const { safeId } = require("../graph-files/utils");
+const { createPgStore } = require("../graph-files/store/pg");
+const { createAuthStore } = require("./store");
+const {
+  REFRESH, TOKEN, accessClaims, clearCookies, cookie, emailOf, hashPassword, nameOf,
+  randomToken, setCookies, validEmail, validPassword, verifyPassword,
+} = require("./security");
+
+const authFailure = (res) => res.status(401).json({ error: "Войдите в аккаунт.", code: "session_expired" });
+const missingGraph = (res) => res.status(404).json({ error: "Graph not found" });
+const write = (req) => req.method !== "GET" && req.method !== "HEAD";
+const tokenOf = (token) => typeof token === "string" && TOKEN.test(token) ? token : null;
+
+function limiter(max, windowMs) {
+  const entries = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    if (entries.size >= 1000) {
+      for (const [key, entry] of entries) if (entry.until <= now) entries.delete(key);
+    }
+    const ip = req.ip || "unknown";
+    let entry = entries.get(ip);
+    if (!entry || entry.until <= now) {
+      if (!entry && entries.size >= 1000) return res.status(429).json({ error: "Слишком много запросов. Попробуйте позже." });
+      entry = { count: 0, until: now + windowMs };
+      entries.set(ip, entry);
+    }
+    if (++entry.count > max) return res.status(429).json({ error: "Слишком много запросов. Попробуйте позже." });
+    next();
+  };
+}
+
+function createPilotAuth({ config, pool }) {
+  const router = express.Router();
+  const auth = config && createAuthStore(pool);
+  const pilotGraphs = config && createPgStore({ pool, workspaceId: PILOT_WORKSPACE });
+  const correctOrigin = (req) => req.get("origin") === config.origin;
+  const currentUser = async (req) => {
+    const claims = accessClaims(req, config.secret);
+    return claims ? auth.sessionUser(claims) : null;
+  };
+  const requireUser = async (req, res, next) => {
+    req.pilotUser = await currentUser(req);
+    if (!req.pilotUser) return authFailure(res);
+    next();
+  };
+  const sendSession = (res, loggedIn) => {
+    setCookies(res, loggedIn.session, config.secret);
+    res.json({ user: loggedIn.user });
+  };
+
+  router.use((req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    if (!config) return res.status(404).json({ error: "Вход пока недоступен." });
+    if (write(req) && !correctOrigin(req)) return res.status(403).json({ error: "Источник запроса не разрешён." });
+    next();
+  });
+
+  const loginAttempts = limiter(30, 5 * 60_000);
+  const sessionRequests = limiter(120, 60_000);
+  let dummyHash;
+  router.post("/login", loginAttempts, async (req, res) => {
+    const email = emailOf(req.body?.email);
+    const password = req.body?.password;
+    if (!validEmail(email) || !validPassword(password)) return res.status(401).json({ error: "Почта или пароль неверны." });
+    const user = await auth.findUser(email);
+    if (!user) dummyHash ??= hashPassword(randomToken());
+    const matches = await verifyPassword(user?.password_hash ?? await dummyHash, password);
+    if (!user || !matches) return res.status(401).json({ error: "Почта или пароль неверны." });
+    sendSession(res, await auth.login(user));
+  });
+
+  router.post("/register", loginAttempts, async (req, res) => {
+    const email = emailOf(req.body?.email);
+    const name = nameOf(req.body?.name);
+    const token = tokenOf(req.body?.invite);
+    const password = req.body?.password;
+    if (!validEmail(email) || !name || !validPassword(password) || !token) {
+      return res.status(400).json({ error: "Нужны имя, почта, приглашение и пароль от 12 до 128 символов." });
+    }
+    const invalid = () => res.status(400).json({ error: "Регистрация недоступна. Проверьте приглашение и почту. Если аккаунт уже есть, войдите и примите приглашение." });
+    if (!await auth.activeInvite(token, email)) return invalid();
+    const result = await auth.register({ token, email, name, passwordHash: await hashPassword(password) });
+    if (!result) return invalid();
+    sendSession(res, result);
+  });
+
+  router.get("/me", requireUser, (req, res) => res.json({ user: req.pilotUser }));
+
+  router.post("/refresh", sessionRequests, async (req, res) => {
+    const token = tokenOf(cookie(req, REFRESH));
+    const result = token ? await auth.refresh(token) : null;
+    if (!result) {
+      clearCookies(res);
+      return authFailure(res);
+    }
+    sendSession(res, result);
+  });
+
+  router.post("/logout", async (req, res) => {
+    await auth.logout(accessClaims(req, config.secret), tokenOf(cookie(req, REFRESH)));
+    clearCookies(res);
+    res.status(204).end();
+  });
+
+  router.get("/pilot-graphs", requireUser, async (req, res) => {
+    res.json({ data: await pilotGraphs.listGraphs({ memberId: req.pilotUser.id }) });
+  });
+
+  router.post("/invites", loginAttempts, requireUser, async (req, res) => {
+    const { graphId, role } = req.body ?? {};
+    const email = emailOf(req.body?.email);
+    if (typeof graphId !== "string" || !PILOT_ID.test(graphId) || !["editor", "viewer"].includes(role) || !validEmail(email)) {
+      return res.status(400).json({ error: "Укажите граф, почту и роль участника." });
+    }
+    const token = await auth.issueInvite({ graphId, email, role, actor: req.pilotUser.id });
+    if (!token) return missingGraph(res);
+    res.status(201).json({ invite: token });
+  });
+
+  router.post("/accept-invite", loginAttempts, requireUser, async (req, res) => {
+    const token = tokenOf(req.body?.invite);
+    if (!token || !await auth.acceptInvite(token, req.pilotUser)) {
+      return res.status(400).json({ error: "Приглашение истекло, уже использовано или предназначено для другой почты." });
+    }
+    res.status(204).end();
+  });
+
+  async function guardGraph(req, res, next) {
+    const graphId = safeId(req.params.id);
+    if (!PILOT_ID.test(graphId ?? "")) return next();
+    res.set("Cache-Control", "no-store");
+    if (!config) return missingGraph(res);
+    if (write(req) && !correctOrigin(req)) return res.status(403).json({ error: "Источник запроса не разрешён." });
+    const user = await currentUser(req);
+    if (!user) return authFailure(res);
+    const role = await auth.graphRole(graphId, user.id);
+    if (!role) return missingGraph(res);
+    if ((role === "viewer" && write(req)) || (role !== "owner" && req.method === "DELETE" && req.path === "/")) {
+      return res.status(403).json({ error: "Недостаточно прав для этой правки." });
+    }
+    req.actor = user.id;
+    req.pilotRole = role;
+    req.graphStore = pilotGraphs;
+    next();
+  }
+
+  return { router, guardGraph };
+}
+
+module.exports = { createPilotAuth };

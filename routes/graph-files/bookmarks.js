@@ -13,7 +13,7 @@
 const express = require("express");
 
 const { resolveGraph } = require("./utils");
-const { getStore } = require("./store");
+const { requestStore } = require("./store");
 
 const router = express.Router();
 
@@ -25,7 +25,7 @@ router.get("/:id/bookmarks", async (req, res) => {
     const fileName = await resolveGraph(req, res);
     if (!fileName) return;
 
-    res.json({ success: true, data: await getStore().listBookmarks(fileName) });
+    res.json({ success: true, data: await requestStore(req).listBookmarks(fileName) });
   } catch (e) {
     console.error("List bookmarks error:", e);
     res.status(500).json({ error: "Failed to read bookmarks" });
@@ -56,7 +56,7 @@ router.put("/:id/bookmarks/:nodeId", async (req, res) => {
 
     // Правка существующей закладки меняет только пришедшие поля (и не
     // createdAt) — иначе список перетасовывается на каждой правке заметки.
-    const { item, created } = await getStore().upsertBookmark(
+    const { item, created } = await requestStore(req).upsertBookmark(
       fileName,
       nodeId,
       { label, kind, note },
@@ -77,7 +77,7 @@ router.delete("/:id/bookmarks/:nodeId", async (req, res) => {
     if (!fileName) return;
 
     const nodeId = String(req.params.nodeId || "").trim();
-    if (!(await getStore().deleteBookmark(fileName, nodeId))) {
+    if (!(await requestStore(req).deleteBookmark(fileName, nodeId))) {
       return res.status(404).json({ error: "Bookmark not found" });
     }
     res.status(204).end();

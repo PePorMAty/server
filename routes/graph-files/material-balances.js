@@ -20,7 +20,7 @@
 const express = require("express");
 
 const { resolveGraph } = require("./utils");
-const { getStore } = require("./store");
+const { requestStore } = require("./store");
 
 const router = express.Router();
 
@@ -33,7 +33,7 @@ router.get("/:id/material-balances", async (req, res) => {
     const fileName = await resolveGraph(req, res);
     if (!fileName) return;
 
-    res.json({ success: true, data: await getStore().getBalances(fileName) });
+    res.json({ success: true, data: await requestStore(req).getBalances(fileName) });
   } catch (e) {
     console.error("List material balances error:", e);
     res.status(500).json({ error: "Failed to read material balances" });
@@ -53,7 +53,7 @@ router.put("/:id/material-balances/:nodeId", async (req, res) => {
       return res.status(400).json({ error: "calcs must be an array" });
     }
 
-    await getStore().putBalance(fileName, nodeId, calcs);
+    await requestStore(req).putBalance(fileName, nodeId, calcs);
 
     res.json({ success: true });
   } catch (e) {

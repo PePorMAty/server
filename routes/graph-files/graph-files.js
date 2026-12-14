@@ -14,7 +14,7 @@ const zlib = require("zlib");
 const { promisify } = require("util");
 
 const { safeId } = require("./utils");
-const { getStore, metaOf, ConflictError } = require("./store");
+const { requestStore, metaOf, ConflictError } = require("./store");
 
 const router = express.Router();
 
@@ -92,7 +92,7 @@ router.post("/save", async (req, res) => {
       },
     };
 
-    const created = await getStore().createGraph(fileName, fileData, { actor: actorOf(req) });
+    const created = await requestStore(req).createGraph(fileName, fileData, { actor: actorOf(req) });
 
     res.json({
       success: true,
@@ -109,7 +109,7 @@ router.get("/", async (req, res) => {
   try {
     // Отдаём только мету, без узлов: библиотека грузит граф целиком лишь для
     // выбранной строки.
-    res.json({ success: true, data: await getStore().listGraphs() });
+    res.json({ success: true, data: await requestStore(req).listGraphs() });
   } catch (e) {
     console.error("List graphs error:", e);
     res.status(500).json({ error: "Failed to read graphs" });
@@ -119,11 +119,11 @@ router.get("/", async (req, res) => {
 router.get("/:id", async (req, res) => {
   try {
     const id = safeId(req.params.id);
-    const existing = id ? await getStore().getGraph(id) : null;
+    const existing = id ? await requestStore(req).getGraph(id) : null;
     if (!existing) {
       return res.status(404).json({ error: "Graph not found" });
     }
-    res.json(existing.content);
+    res.json(req.pilotRole ? { ...existing.content, pilotRole: req.pilotRole } : existing.content);
   } catch (e) {
     console.error("Read graph error:", e);
     res.status(500).json({ error: "Failed to read graph" });
@@ -137,7 +137,7 @@ router.delete("/:id", async (req, res) => {
 
     // Закладки и история графа без него бессмысленны — хранилище уносит их
     // вместе с ним (в базе — мягко, восстановимо).
-    const removed = await getStore().deleteGraph(fileName, { actor: actorOf(req) });
+    const removed = await requestStore(req).deleteGraph(fileName, { actor: actorOf(req) });
     if (!removed) return res.status(404).json({ error: "Graph not found" });
 
     res.status(204).end();
@@ -159,8 +159,11 @@ router.put("/:id", async (req, res) => {
     }
     const id = safeId(req.params.id);
     if (!id) return res.status(404).json({ error: "Graph not found" });
+    if (req.pilotRole && (!Number.isSafeInteger(version) || version < 1)) {
+      return res.status(400).json({ error: "Для сохранения пилотного графа нужна его версия." });
+    }
 
-    const store = getStore();
+    const store = requestStore(req);
     const saved = await store.updateGraph(
       id,
       (content) => {
@@ -234,7 +237,7 @@ router.patch("/:id", async (req, res) => {
 
     const id = safeId(req.params.id);
     const saved = id
-      ? await getStore().updateGraph(
+      ? await requestStore(req).updateGraph(
           id,
           (content) => {
             const meta = { ...(content.meta ?? {}) };

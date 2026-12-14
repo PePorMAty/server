@@ -4,7 +4,7 @@
 // Сами данные графов — через хранилище (../store: файлы или PostgreSQL).
 
 const store = require("./store");
-const { getStore } = require("../store");
+const { requestStore } = require("../store");
 
 /**
  * Начало любого роута, работающего с приложением к графу (закладки, история):
@@ -20,7 +20,7 @@ async function resolveGraph(req, res) {
     return null;
   }
 
-  if (!(await getStore().graphExists(fileName))) {
+  if (!(await requestStore(req).graphExists(fileName))) {
     res.status(404).json({ error: "Graph not found" });
     return null;
   }

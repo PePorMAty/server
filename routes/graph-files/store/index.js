@@ -37,6 +37,10 @@ function setStore(store) {
   current = store;
 }
 
+function requestStore(req) {
+  return req.graphStore ?? getStore();
+}
+
 /**
  * Проверка при запуске сервера с GRAPH_STORE=pg: есть ли схема. Без неё
  * библиотека отвечала бы 500 на каждый запрос — лучше сказать в журнале
@@ -53,6 +57,7 @@ async function checkPgStore() {
 
 module.exports = {
   getStore,
+  requestStore,
   setStore,
   storeKind,
   checkPgStore,
