@@ -90,7 +90,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
   }
 
   /** Сохранение графа — без указателя узлов (его пересчитывает updateGraph). */
-  async function saveGraph(id, update, { expectedVersion, bump = true, actor = null } = {}) {
+  async function saveGraph(id, update, { expectedVersion, bump = true, actor = null, addedNode } = {}) {
     return tx(async (c) => {
       const { rows } = await c.query(
         "SELECT content, version FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL FOR UPDATE",
@@ -99,12 +99,30 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
       if (!rows.length) return null;
       const current = rows[0].content;
       const version = Number(rows[0].version);
+      if (addedNode) {
+        const { rowCount } = await c.query(
+          `SELECT 1 FROM app.graph_access a JOIN app.users u ON u.id = a.user_id
+           WHERE a.graph_id = $1 AND a.user_id = $2 AND a.role IN ('owner', 'editor') AND u.disabled_at IS NULL`,
+          [id, actor],
+        );
+        if (!rowCount) return { error: "forbidden" };
+        const { rows: [previous] } = await c.query(
+          `SELECT version, actor_id = $3 AND node = $4::jsonb AS same FROM app.graph_operations
+           WHERE graph_id = $1 AND operation_id = $2`, [id, addedNode.id, actor, json(addedNode)],
+        );
+        if (previous) return previous.same ? { version: Number(previous.version) } : { error: "duplicate" };
+        if (current.graph.nodes.some((node) => node.id === addedNode.id)) return { error: "duplicate" };
+      }
       if (expectedVersion != null && Number(expectedVersion) !== version) {
         throw new ConflictError({ id, version, meta: metaOf(id, current) });
       }
       const updated = await update(current);
       const nextVersion = bump ? version + 1 : version;
       const next = { ...updated, meta: { ...(updated.meta ?? {}), version: nextVersion } };
+      if (addedNode) await c.query(
+        `INSERT INTO app.graph_operations (graph_id, operation_id, version, actor_id, node)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`, [id, addedNode.id, nextVersion, actor, json(addedNode)],
+      );
       if (bump) {
         // Прежнее сохранение — в ревизии; старше revisionsKeep — долой.
         await c.query(
@@ -182,6 +200,20 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
       // Имя и описание (bump: false) узлы не меняют — указатель тот же.
       if (saved && opts.bump !== false) scheduleReindex(id);
       return saved;
+    },
+
+    addLiveNode(id, node, actor) {
+      return saveGraph(id, (current) => {
+        const state = current.state ?? {};
+        return {
+          ...current,
+          meta: { ...current.meta, updatedAt: new Date().toISOString() },
+          graph: { ...current.graph, nodes: [...current.graph.nodes, node] },
+          state: node.type === "product"
+            ? { ...state, leaf_nodes: [...(Array.isArray(state.leaf_nodes) ? state.leaf_nodes : []), node.id] }
+            : state,
+        };
+      }, { actor, addedNode: node });
     },
 
     /** Когда пересчитаны указатели узлов всех сохранений до этой минуты (тесты). */

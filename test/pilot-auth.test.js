@@ -1,9 +1,11 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
+const { once } = require("node:events");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const express = require("express");
+const { WebSocket } = require("ws");
 const { Pool } = require("pg");
 const { lockTestDb } = require("./helpers/pg");
 const { migrate } = require("../db/migrate");
@@ -13,6 +15,7 @@ const { createAuthStore } = require("../routes/auth/store");
 const { hashPassword, configFromEnv } = require("../routes/auth/security");
 const { createPgStore, setStore } = require("../routes/graph-files/store");
 const { indexGraph } = require("../routes/knowledge/graphIndex");
+const { createGraphLive } = require("../routes/graph-files/live");
 
 const origin = "https://pilot.example.test";
 const secret = "test key only; not used for any deployed service";
@@ -26,6 +29,14 @@ test("пилот работает только при настроенном HTT
 });
 
 test("приглашения, JWT, ротация и доступ к пилотному графу в PostgreSQL", { skip: !pgUrl }, async (t) => {
+  const liveFlag = process.env.GRAPH_LIVE_SYNC;
+  process.env.GRAPH_LIVE_SYNC = "1";
+  const sockets = [];
+  t.after(() => {
+    for (const socket of sockets) socket.terminate();
+    if (liveFlag === undefined) delete process.env.GRAPH_LIVE_SYNC;
+    else process.env.GRAPH_LIVE_SYNC = liveFlag;
+  });
   const pool = new Pool({ connectionString: pgUrl, max: 5 });
   const unlock = await lockTestDb(pool);
   const id = `pilot-${randomUUID()}.json`;
@@ -74,12 +85,14 @@ test("приглашения, JWT, ротация и доступ к пилот�
 
   const app = express();
   const pilot = createPilotAuth({ config: { origin, secret }, pool });
+  const live = createGraphLive({ config: { origin, secret }, pool });
   app.use(express.json());
   app.use("/api/auth", pilot.router);
   app.use("/api/graph-files", pilot.guardLibrary);
   app.use("/api/graph-files/:id", pilot.guardGraph);
-  app.use("/api/graph-files", require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"));
+  app.use("/api/graph-files", live.router, require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"));
   const server = app.listen(0, "127.0.0.1");
+  live.attach(server);
   t.after(() => new Promise((resolve) => server.close(resolve)));
   await new Promise((resolve) => server.once("listening", resolve));
   const base = `http://127.0.0.1:${server.address().port}/api`;
@@ -150,6 +163,55 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await send(graph, { method: "PUT", cookie: editor, body: { nodes: [], edges: [], version: 1 } })).status, 409);
   assert.equal((await send(graph + "/bookmarks/p", { method: "PUT", cookie: editor, body: { label: "Узел" } })).status, 201);
   assert.equal((await send(graph, { method: "PATCH", from: "https://other.example.test", cookie: editor, body: { name: "forbidden" } })).status, 403);
+
+  const connect = (cookie, after) => {
+    const stream = new WebSocket(`ws://127.0.0.1:${server.address().port}/api/graph-files/live-events?id=${id}&after=${after}`, { headers: { Origin: origin, Cookie: cookie } });
+    sockets.push(stream);
+    return stream;
+  };
+  const waitForMessages = (stream, accept) => new Promise((resolve, reject) => {
+    const messages = [];
+    const timeout = setTimeout(() => reject(new Error("Нет ожидаемого обновления графа")), 5000);
+    const onMessage = (raw) => {
+      messages.push(JSON.parse(raw));
+      if (!accept(messages)) return;
+      clearTimeout(timeout);
+      stream.off("message", onMessage);
+      resolve(messages);
+    };
+    stream.on("message", onMessage);
+  });
+  const ownerStream = connect(ownerCookies, 2);
+  const editorStream = connect(editor, 2);
+  const done = (messages) => messages.some((message) => message.type === "ready");
+  await Promise.all([waitForMessages(ownerStream, done), waitForMessages(editorStream, done)]);
+  const unauthorized = connect(otherCookies, 2);
+  assert.equal((await once(unauthorized, "close"))[0], 4403);
+  const collectNodes = (messages) => messages.flatMap((message) => message.operations ?? []);
+  const receive = [ownerStream, editorStream].map((stream) => waitForMessages(stream, (messages) => collectNodes(messages).length === 2));
+  const newNode = (type) => ({ id: randomUUID(), type, position: { x: 10, y: 20 } });
+  const first = newNode("product");
+  const second = newNode("transformation");
+  const add = (cookie, body) => send(graph + "/live-operations", { method: "POST", cookie, body });
+  assert.equal((await add(viewer, first)).status, 403);
+  const saved = await Promise.all([add(ownerCookies, first), add(editor, second)]);
+  assert.deepEqual(saved.map((response) => response.status), [200, 200]);
+  for (const messages of await Promise.all(receive)) {
+    const operations = collectNodes(messages);
+    assert.deepEqual(operations.map(({ version }) => version), [3, 4]);
+    assert.deepEqual(operations.map(({ node }) => node.id).sort(), [first.id, second.id].sort());
+  }
+  assert.equal((await add(ownerCookies, first)).status, 200);
+  assert.equal((await add(ownerCookies, { ...first, type: "transformation" })).status, 409);
+  const reopened = await (await send(graph, { cookie: viewer })).json();
+  assert.equal(reopened.meta.version, 4);
+  assert.equal(reopened.liveSync, true);
+  assert.deepEqual(reopened.graph.nodes.map(({ id }) => id).sort(), [first.id, second.id].sort());
+  const reconnected = await waitForMessages(connect(viewer, 2), (messages) => collectNodes(messages).length === 2);
+  assert.deepEqual(collectNodes(reconnected).map(({ version }) => version), [3, 4]);
+  const snapshot = await waitForMessages(connect(viewer, 1), (messages) => messages.some(({ type }) => type === "snapshot"));
+  assert.deepEqual(snapshot, [{ type: "snapshot" }]);
+  assert.equal((await send(graph, { method: "PUT", cookie: editor, body: { nodes: [], edges: [], version: 2 } })).status, 409);
 
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
