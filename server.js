@@ -28,6 +28,7 @@ const knowledgeRoutes = require("./routes/knowledge/knowledge");
 const chatRoutes = require("./routes/chat/chat");
 const { createPilotAuth } = require("./routes/auth/auth");
 const { configFromEnv } = require("./routes/auth/security");
+const { createGraphLive } = require("./routes/graph-files/live");
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -63,7 +64,9 @@ app.use((req, res, next) => {
 });
 
 const authConfig = configFromEnv();
-const pilotAuth = createPilotAuth({ config: authConfig, pool: authConfig ? require("./db/pool").getPool() : null });
+const authPool = authConfig ? require("./db/pool").getPool() : null;
+const pilotAuth = createPilotAuth({ config: authConfig, pool: authPool });
+const liveGraphs = createGraphLive({ config: authConfig, pool: authPool });
 app.use("/api/auth", express.json({ limit: "16kb" }), pilotAuth.router);
 app.use("/api/graph-files", pilotAuth.guardLibrary);
 app.use("/api/graph-files/:id", pilotAuth.guardGraph);
@@ -160,7 +163,7 @@ app.use("/api/graphs", graphAggregate);
 app.use("/api/graphs", chainRoutes);
 // Закладки, история, расчёты баланса и идентификаторы продуктов монтируются на тот же префикс: их пути
 // на сегмент длиннее (/:id/bookmarks), поэтому с «/:id» графов не конфликтуют.
-app.use("/api/graph-files", graphFileRoutes);
+app.use("/api/graph-files", liveGraphs.router, graphFileRoutes);
 app.use("/api/graph-files", graphBookmarks);
 app.use("/api/graph-files", graphHistory);
 app.use("/api/graph-files", graphBalances);
@@ -289,3 +292,4 @@ const server = app.listen(PORT, "0.0.0.0", () => {
 server.requestTimeout = 0; // отключить таймаут на весь запрос
 server.headersTimeout = 0; // отключить таймаут на заголовки
 server.keepAliveTimeout = 75_000; // опционально
+liveGraphs.attach(server);
