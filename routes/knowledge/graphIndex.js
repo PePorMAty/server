@@ -15,6 +15,7 @@
 // Без миграции 004 ничего не делает.
 
 const { productKeys } = require("../local-sources/utils/store");
+const { LIBRARY_WORKSPACE } = require("../../db/graphScopes");
 
 /** Узлы графа → строки указателя. */
 function indexRows(content) {
@@ -85,8 +86,8 @@ async function indexGraph(pool, graphId) {
   try {
     await client.query("BEGIN");
     const { rows } = await client.query(
-      "SELECT content, version FROM app.graphs WHERE id = $1 AND deleted_at IS NULL",
-      [graphId],
+      "SELECT content, version FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+      [graphId, LIBRARY_WORKSPACE],
     );
     await client.query("DELETE FROM app.graph_nodes WHERE graph_id = $1", [graphId]);
     if (!rows.length) {
@@ -130,9 +131,10 @@ async function ensureGraphIndex(pool) {
   if (!(await indexReady(pool))) return null;
   const { rows } = await pool.query(
     `SELECT g.id FROM app.graphs g LEFT JOIN app.graph_index i ON i.graph_id = g.id
-     WHERE (g.deleted_at IS NULL AND (i.graph_id IS NULL OR i.version <> g.version))
-        OR (g.deleted_at IS NOT NULL AND i.graph_id IS NOT NULL)
+     WHERE (g.workspace_id = $1 AND g.deleted_at IS NULL AND (i.graph_id IS NULL OR i.version <> g.version))
+        OR ((g.deleted_at IS NOT NULL OR g.workspace_id <> $1) AND i.graph_id IS NOT NULL)
      ORDER BY g.id`,
+    [LIBRARY_WORKSPACE],
   );
   let nodes = 0;
   for (const r of rows) nodes += (await indexGraph(pool, r.id)) || 0;

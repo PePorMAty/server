@@ -298,6 +298,7 @@ async function findRoute(slice, to, from = "", { cardOf = null, depth = 4, branc
  * готовый кусок цепочки, а не строить его заново за запросы к модели.
  */
 async function libraryChains(pool, product, direction) {
+  const { LIBRARY_WORKSPACE } = require("../../db/graphScopes");
   const keys = productKeys(product);
   if (!pool || !keys.length) return [];
   const side = direction === "up" ? "out_keys" : "in_keys";
@@ -305,11 +306,11 @@ async function libraryChains(pool, product, direction) {
     `SELECT n.graph_id, g.name, COUNT(*)::int AS steps
      FROM app.graph_nodes n
      JOIN app.graphs g ON g.id = n.graph_id AND g.deleted_at IS NULL
-     WHERE n.type = 'transformation' AND n.${side} && $1::text[]
+     WHERE g.workspace_id = $2 AND n.type = 'transformation' AND n.${side} && $1::text[]
      GROUP BY n.graph_id, g.name, g.updated_at
      ORDER BY steps DESC, g.updated_at DESC
      LIMIT 10`,
-    [keys],
+    [keys, LIBRARY_WORKSPACE],
   );
   const out = [];
   for (const r of rows) {

@@ -19,6 +19,7 @@
 
 const { ConflictError, metaOf, versionOf, nodeCount } = require("./common");
 const { HISTORY_LIMIT } = require("./files");
+const { LIBRARY_WORKSPACE } = require("../../../db/graphScopes");
 
 const json = (v) => JSON.stringify(v);
 
@@ -37,7 +38,7 @@ async function reindex(pool, id) {
 }
 const iso = (d) => (d instanceof Date ? d.toISOString() : d);
 
-function createPgStore({ pool, revisionsKeep = Number(process.env.GRAPH_REVISIONS_KEEP) || 5 }) {
+function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = Number(process.env.GRAPH_REVISIONS_KEEP) || 5 }) {
   // Пересчёты указателя — по очереди: два сохранения одного графа подряд не
   // пишут его указатель наперегонки.
   let indexing = Promise.resolve();
@@ -92,8 +93,8 @@ function createPgStore({ pool, revisionsKeep = Number(process.env.GRAPH_REVISION
   async function saveGraph(id, update, { expectedVersion, bump = true, actor = null } = {}) {
     return tx(async (c) => {
       const { rows } = await c.query(
-        "SELECT content, version FROM app.graphs WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-        [id],
+        "SELECT content, version FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL FOR UPDATE",
+        [id, workspaceId],
       );
       if (!rows.length) return null;
       const current = rows[0].content;
@@ -130,36 +131,38 @@ function createPgStore({ pool, revisionsKeep = Number(process.env.GRAPH_REVISION
     kind: "pg",
 
     // ---------- графы ----------
-    async listGraphs() {
+    async listGraphs({ memberId } = {}) {
       const { rows } = await pool.query(
-        `SELECT id, content->'meta' AS meta,
+        `SELECT g.id, g.content->'meta' AS meta, ${memberId ? "a.role" : "NULL AS role"},
                 CASE WHEN jsonb_typeof(content->'state'->'leaf_nodes') = 'array'
                      THEN jsonb_array_length(content->'state'->'leaf_nodes') ELSE 0 END AS leaf_count
-           FROM app.graphs WHERE deleted_at IS NULL ORDER BY id`,
+           FROM app.graphs g ${memberId ? "JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $2" : ""}
+           WHERE g.workspace_id = $1 AND g.deleted_at IS NULL ORDER BY g.id`,
+        memberId ? [workspaceId, memberId] : [workspaceId],
       );
-      return rows.map((r) => metaOf(r.id, { meta: r.meta ?? {} }, r.leaf_count));
+      return rows.map((r) => ({ ...metaOf(r.id, { meta: r.meta ?? {} }, r.leaf_count), ...(r.role ? { pilotRole: r.role } : {}) }));
     },
 
     async getGraph(id) {
       const { rows } = await pool.query(
-        "SELECT content, version FROM app.graphs WHERE id = $1 AND deleted_at IS NULL",
-        [id],
+        "SELECT content, version FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+        [id, workspaceId],
       );
       if (!rows.length) return null;
       return { id, content: rows[0].content, version: Number(rows[0].version) };
     },
 
     async graphExists(id) {
-      const { rowCount } = await pool.query("SELECT 1 FROM app.graphs WHERE id = $1 AND deleted_at IS NULL", [id]);
+      const { rowCount } = await pool.query("SELECT 1 FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL", [id, workspaceId]);
       return rowCount > 0;
     },
 
     async createGraph(id, content, { actor = null } = {}) {
       const next = { ...content, meta: { ...(content.meta ?? {}), version: 1 } };
       await pool.query(
-        `INSERT INTO app.graphs (id, name, content, node_count, version, created_by, updated_by)
-         VALUES ($1, $2, $3::jsonb, $4, 1, $5, $5)`,
-        [id, String(next.meta.name ?? id), json(next), nodeCount(next), actor],
+        `INSERT INTO app.graphs (id, name, content, node_count, version, created_by, updated_by, workspace_id)
+         VALUES ($1, $2, $3::jsonb, $4, 1, $5, $5, $6)`,
+        [id, String(next.meta.name ?? id), json(next), nodeCount(next), actor, workspaceId],
       );
       scheduleReindex(id);
       return { id, content: next, version: 1 };
@@ -180,8 +183,8 @@ function createPgStore({ pool, revisionsKeep = Number(process.env.GRAPH_REVISION
     async deleteGraph(id) {
       const deleted = await tx(async (c) => {
         const { rowCount } = await c.query(
-          "UPDATE app.graphs SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
-          [id],
+          "UPDATE app.graphs SET deleted_at = now() WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+          [id, workspaceId],
         );
         return rowCount > 0;
       }, id);
