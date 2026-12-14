@@ -1,5 +1,5 @@
 const express = require("express");
-const { PILOT_ID, PILOT_WORKSPACE } = require("../../db/graphScopes");
+const { PILOT_WORKSPACE } = require("../../db/graphScopes");
 const { safeId } = require("../graph-files/utils");
 const { createPgStore } = require("../graph-files/store/pg");
 const { createAuthStore } = require("./store");
@@ -12,6 +12,7 @@ const authFailure = (res) => res.status(401).json({ error: "Войдите в а
 const missingGraph = (res) => res.status(404).json({ error: "Graph not found" });
 const write = (req) => req.method !== "GET" && req.method !== "HEAD";
 const tokenOf = (token) => typeof token === "string" && TOKEN.test(token) ? token : null;
+const graphIdOf = (raw) => typeof raw === "string" && raw.length <= 255 && safeId(raw) === raw && raw.endsWith(".json") ? raw : null;
 
 function limiter(max, windowMs) {
   const entries = new Map();
@@ -42,6 +43,7 @@ function createPilotAuth({ config, pool }) {
     return claims ? auth.sessionUser(claims) : null;
   };
   const requireUser = async (req, res, next) => {
+    if (!config) return authFailure(res);
     req.pilotUser = await currentUser(req);
     if (!req.pilotUser) return authFailure(res);
     next();
@@ -105,14 +107,24 @@ function createPilotAuth({ config, pool }) {
     res.status(204).end();
   });
 
-  router.get("/pilot-graphs", requireUser, async (req, res) => {
-    res.json({ data: await pilotGraphs.listGraphs({ memberId: req.pilotUser.id }) });
+  async function listGraphs(req, res) {
+    const data = await pilotGraphs.listGraphs({ memberId: req.pilotUser.id });
+    res.json({ success: true, data, count: data.length });
+  }
+
+  router.get("/pilot-graphs", requireUser, listGraphs);
+
+  router.get("/graph-access/:id", requireUser, async (req, res) => {
+    const graphId = graphIdOf(req.params.id);
+    const data = graphId && await auth.graphMembers(graphId, req.pilotUser.id);
+    if (!data) return missingGraph(res);
+    res.json({ data });
   });
 
   router.post("/invites", loginAttempts, requireUser, async (req, res) => {
     const { graphId, role } = req.body ?? {};
     const email = emailOf(req.body?.email);
-    if (typeof graphId !== "string" || !PILOT_ID.test(graphId) || !["editor", "viewer"].includes(role) || !validEmail(email)) {
+    if (!graphIdOf(graphId) || !["editor", "viewer"].includes(role) || !validEmail(email)) {
       return res.status(400).json({ error: "Укажите граф, почту и роль участника." });
     }
     const token = await auth.issueInvite({ graphId, email, role, actor: req.pilotUser.id });
@@ -128,26 +140,35 @@ function createPilotAuth({ config, pool }) {
     res.status(204).end();
   });
 
-  async function guardGraph(req, res, next) {
-    const graphId = safeId(req.params.id);
-    if (!PILOT_ID.test(graphId ?? "")) return next();
+  async function guardLibrary(req, res, next) {
     res.set("Cache-Control", "no-store");
-    if (!config) return missingGraph(res);
+    if (!config) return authFailure(res);
     if (write(req) && !correctOrigin(req)) return res.status(403).json({ error: "Источник запроса не разрешён." });
-    const user = await currentUser(req);
-    if (!user) return authFailure(res);
-    const role = await auth.graphRole(graphId, user.id);
-    if (!role) return missingGraph(res);
-    if ((role === "viewer" && write(req)) || (role !== "owner" && req.method === "DELETE" && req.path === "/")) {
-      return res.status(403).json({ error: "Недостаточно прав для этой правки." });
-    }
-    req.actor = user.id;
-    req.pilotRole = role;
+    req.pilotUser = await currentUser(req);
+    if (!req.pilotUser) return authFailure(res);
+    req.actor = req.pilotUser.id;
     req.graphStore = pilotGraphs;
     next();
   }
 
-  return { router, guardGraph };
+  async function guardGraph(req, res, next) {
+    if (req.method === "POST" && req.params.id === "save" && req.path === "/") return next();
+    const graphId = safeId(req.params.id);
+    const role = graphId && await auth.graphRole(graphId, req.pilotUser.id);
+    if (!role) return missingGraph(res);
+    if ((role === "viewer" && write(req)) || (role !== "owner" && req.method === "DELETE" && req.path === "/")) {
+      return res.status(403).json({ error: "Недостаточно прав для этой правки." });
+    }
+    req.pilotRole = role;
+    next();
+  }
+
+  function guardAdmin(req, res, next) {
+    if (req.pilotUser.siteRole !== "admin") return res.status(403).json({ error: "Недостаточно прав." });
+    next();
+  }
+
+  return { router, guardLibrary, guardGraph, guardAdmin, listGraphs };
 }
 
 module.exports = { createPilotAuth };

@@ -65,6 +65,7 @@ app.use((req, res, next) => {
 const authConfig = configFromEnv();
 const pilotAuth = createPilotAuth({ config: authConfig, pool: authConfig ? require("./db/pool").getPool() : null });
 app.use("/api/auth", express.json({ limit: "16kb" }), pilotAuth.router);
+app.use("/api/graph-files", pilotAuth.guardLibrary);
 app.use("/api/graph-files/:id", pilotAuth.guardGraph);
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
@@ -111,10 +112,7 @@ const connectDB = async () => {
       console.log("✅ Database synchronized");
     }
   } catch (error) {
-    // БД не обязательна: share (/api/graphs/share) и graph-files работают на
-    // файлах, AI-роуты — через OpenAI. Не роняем процесс при недоступной БД —
-    // логируем и продолжаем. Откажут только DB-эндпоинты
-    // (GET /api/graphs, /api/stats, /api/health).
+    // Сервер остаётся доступен для маршрутов, которым не нужна БД.
     console.error(
       "⚠️  PostgreSQL недоступен — продолжаем работу без БД:",
       error.message,
@@ -210,39 +208,11 @@ app.get("/api/health", async (req, res) => {
   }
 });
 
-// Получение списка графов
-app.get("/api/graphs", async (req, res) => {
-  try {
-    const { Graph } = require("./models");
-    const graphs = await Graph.findAll({
-      attributes: [
-        "id",
-        "name",
-        "userPrompt",
-        "nodeCount",
-        "edgeCount",
-        "createdAt",
-        "updatedAt",
-      ],
-      order: [["createdAt", "DESC"]],
-    });
-
-    res.json({
-      success: true,
-      data: graphs,
-      count: graphs.length,
-    });
-  } catch (error) {
-    console.error("Error fetching graphs:", error);
-    res.status(500).json({
-      success: false,
-      error: "Failed to fetch graphs",
-    });
-  }
-});
+// Старый адрес списка тоже использует закрытую библиотеку.
+app.get("/api/graphs", pilotAuth.guardLibrary, pilotAuth.listGraphs);
 
 // Статистика системы
-app.get("/api/stats", async (req, res) => {
+app.get("/api/stats", pilotAuth.guardLibrary, pilotAuth.guardAdmin, async (req, res) => {
   try {
     const { Graph, Node, Edge } = require("./models");
 

@@ -1,6 +1,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
 const express = require("express");
 const { Pool } = require("pg");
 const { lockTestDb } = require("./helpers/pg");
@@ -26,6 +28,9 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const pool = new Pool({ connectionString: pgUrl, max: 5 });
   const unlock = await lockTestDb(pool);
   const id = `pilot-${randomUUID()}.json`;
+  const legacyId = `legacy-${randomUUID()}.json`;
+  const orphanId = `orphan-${randomUUID()}.json`;
+  const createdIds = [id, legacyId, orphanId];
   const suffix = randomUUID();
   const ownerEmail = `owner-${suffix}@example.test`;
   const editorEmail = `editor-${suffix}@example.test`;
@@ -34,7 +39,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const emails = [ownerEmail, editorEmail, viewerEmail, otherEmail];
   const password = "test passphrase only";
   t.after(async () => {
-    await pool.query("DELETE FROM app.graphs WHERE id = $1", [id]);
+    await pool.query("DELETE FROM app.graphs WHERE id = ANY($1)", [createdIds]);
     await pool.query("DELETE FROM app.users WHERE email = ANY($1)", [emails]);
     setStore(null);
     await unlock();
@@ -48,10 +53,21 @@ test("приглашения, JWT, ротация и доступ к пилот�
   );
   const publicStore = createPgStore({ pool });
   setStore(publicStore);
+  const libraryMigration = readFileSync(path.join(__dirname, "../db/migrations/006_private_library.sql"), "utf8");
+  await publicStore.createGraph(legacyId, { meta: { name: "Существующий граф" }, graph: { nodes: [], edges: [] }, state: {} });
+  await publicStore.whenIndexed();
+  await pool.query(libraryMigration);
+  assert.equal(await publicStore.getGraph(legacyId), null);
+  assert.equal((await pool.query("SELECT role FROM app.graph_access WHERE graph_id = $1 AND user_id = $2", [legacyId, owner.id])).rows[0]?.role, "owner");
+  await pool.query("UPDATE app.users SET site_role = 'admin' WHERE email = $1", [otherEmail]);
+  await publicStore.createGraph(orphanId, { meta: { name: "Граф без владельца" }, graph: { nodes: [], edges: [] }, state: {} });
+  await publicStore.whenIndexed();
+  await pool.query(libraryMigration);
+  assert.equal(await publicStore.getGraph(orphanId), null);
+  assert.equal((await pool.query("SELECT role FROM app.graph_access WHERE graph_id = $1", [orphanId])).rowCount, 0);
   await createPgStore({ pool, workspaceId: PILOT_WORKSPACE }).createGraph(id, {
     meta: { name: "Пилот" }, graph: { nodes: [{ id: "p", type: "product", data: { label: "Тестовый узел" } }], edges: [] }, state: {},
-  });
-  await pool.query("INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, 'owner')", [id, owner.id]);
+  }, { actor: owner.id });
   assert.equal(await publicStore.getGraph(id), null);
   assert.equal(await indexGraph(pool, id), 0);
 
@@ -59,6 +75,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const pilot = createPilotAuth({ config: { origin, secret }, pool });
   app.use(express.json());
   app.use("/api/auth", pilot.router);
+  app.use("/api/graph-files", pilot.guardLibrary);
   app.use("/api/graph-files/:id", pilot.guardGraph);
   app.use("/api/graph-files", require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"));
   const server = app.listen(0, "127.0.0.1");
@@ -75,14 +92,25 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const login = (email) => send("/auth/login", { method: "POST", body: { email, password } });
   assert.equal((await send(graph)).status, 401);
   assert.equal((await send(`/graph-files/ignored%2F${id}/bookmarks`)).status, 401);
-  assert.equal((await (await send("/graph-files")).json()).data.some((item) => item.id === id), false);
+  assert.equal((await send("/graph-files")).status, 401);
+  assert.equal((await send(`/graph-files/${legacyId}`)).status, 401);
 
   const ownerLogin = await login(ownerEmail);
   assert.equal(ownerLogin.status, 200);
   assert.equal((await ownerLogin.json()).user.siteRole, "admin");
   for (const value of ownerLogin.headers.getSetCookie()) assert.match(value, /HttpOnly; Secure; SameSite=Strict/i);
   const ownerCookies = cookies(ownerLogin);
-  assert.equal((await send(graph, { cookie: cookies(await login(otherEmail)) })).status, 404);
+  const otherCookies = cookies(await login(otherEmail));
+  assert.equal((await send(graph, { cookie: otherCookies })).status, 404);
+  assert.deepEqual((await (await send("/graph-files", { cookie: otherCookies })).json()).data, []);
+  assert.equal((await (await send(`/graph-files/${legacyId}`, { cookie: ownerCookies })).json()).pilotRole, "owner");
+
+  const newGraph = await send("/graph-files/save", { method: "POST", cookie: ownerCookies, body: { name: "Мой граф", nodes: [], edges: [] } });
+  assert.equal(newGraph.status, 200);
+  const { file } = await newGraph.json();
+  createdIds.push(file);
+  assert.equal((await (await send(`/graph-files/${file}`, { cookie: ownerCookies })).json()).pilotRole, "owner");
+  assert.equal((await send(`/graph-files/${file}`, { cookie: otherCookies })).status, 404);
 
   async function invite(email, role) {
     const result = await send("/auth/invites", { method: "POST", cookie: ownerCookies, body: { graphId: id, email, role } });
@@ -98,6 +126,14 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await register(editorEmail, editorInvite)).status, 400);
   const editor = cookies(editorRegistration);
   const viewer = cookies(await register(viewerEmail, await invite(viewerEmail, "viewer")));
+  const ownerList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
+  assert.deepEqual(ownerList.map(({ id }) => id).sort(), [legacyId, id, file].sort());
+  assert.deepEqual((await (await send("/graph-files", { cookie: editor })).json()).data.map(({ id, pilotRole }) => [id, pilotRole]), [[id, "editor"]]);
+  assert.equal((await send(`/auth/graph-access/${id}`, { cookie: editor })).status, 404);
+  const members = (await (await send(`/auth/graph-access/${id}`, { cookie: ownerCookies })).json()).data;
+  assert.deepEqual(Object.fromEntries(members.map(({ email, role }) => [email, role])), {
+    [ownerEmail]: "owner", [editorEmail]: "editor", [viewerEmail]: "viewer",
+  });
 
   assert.equal((await (await send(graph, { cookie: viewer })).json()).pilotRole, "viewer");
   assert.equal((await send(graph + "/bookmarks", { cookie: viewer })).status, 200);

@@ -139,6 +139,16 @@ function createAuthStore(pool) {
       );
       return rows[0]?.role ?? null;
     },
+    async graphMembers(graphId, ownerId) {
+      if (await this.graphRole(graphId, ownerId) !== "owner") return null;
+      const { rows } = await pool.query(
+        `SELECT u.id, u.name, u.email, m.role FROM app.graph_access m JOIN app.users u ON u.id = m.user_id
+         WHERE m.graph_id = $1 AND u.disabled_at IS NULL
+           AND EXISTS (SELECT 1 FROM app.graph_access a WHERE a.graph_id = m.graph_id AND a.user_id = $2 AND a.role = 'owner')
+         ORDER BY m.role = 'owner' DESC, u.name, u.email`, [graphId, ownerId],
+      );
+      return rows;
+    },
   };
 }
 
