@@ -108,6 +108,18 @@ test("промпт: правила и справочные данные откр
   assert.doesNotMatch(graphContextText(readGraphSlice({ products: [] })), /ВЫБРАННЫЙ УЗЕЛ/);
 });
 
+test("чат получает свежую сводку всего полотна и ссылки на продукты из ответа", async () => {
+  calls = [];
+  replies = [{ content: "Для фенола на графе есть преобразование." }];
+  const afterEdit = readGraphSlice({ ...slice, graphTruncated: true, totals: { products: 601, transformations: 1, alternatives: 0 } });
+  const { done } = await chat("Сколько продуктов сейчас?", {
+    slice: afterEdit, mode: "info", history: [{ role: "assistant", content: "В графе 600 продуктов." }],
+  });
+  assert.match(calls[0].messages.at(-1).content, /продуктов 601, преобразований 1/);
+  assert.match(calls[0].messages.at(-1).content, /Срез для поиска: 3 продуктов/);
+  assert.deepEqual(done.graphProducts, [{ id: "n1", label: "Фенол" }]);
+});
+
 test("инструменты графа и предложение шага: узел по синониму, предложение — клиенту", async () => {
   calls = [];
   replies = [
@@ -868,6 +880,29 @@ test("ГИСП: без базы — честно «не подключена»",
   const r = await chainTool("gisp_check", {});
   if (r.result.ready) assert.equal(r.result.checked, chain.products.length);
   else assert.equal(r.summary, "ГИСП — база не подключена");
+});
+
+test("вопрос о производителях получает записи ГИСП, регион учёта и ссылку", async (t) => {
+  const store = require("../routes/industry/utils/store");
+  t.mock.method(store, "status", () => ({ ready: true, actualAt: "2026-12-01" }));
+  t.mock.method(store, "lookupProduct", (name) => {
+    assert.equal(name, "Фенол");
+    return {
+      found: true, entryCount: 1, producerCount: 1, regionCount: 1,
+      producers: [{ producer: "Тестовый завод", region: "Тульская область", regionFromInn: true,
+        status: "active", regNumber: "ТЕСТ-25", product: name }],
+    };
+  });
+  calls = [];
+  replies = [{ content: "Фенол указан в записи ТЕСТ-25." }];
+  const { done } = await chat("Кто производит фенол в России?", { mode: "info" });
+  const input = calls[0].messages.at(-1).content;
+  assert.match(input, /2026-12-01/);
+  assert.match(input, /Тестовый завод/);
+  assert.match(input, /Тульская область/);
+  assert.match(input, /"regionFromInn":true/);
+  assert.match(done.reply, /https:\/\/gisp\.gov\.ru\/pp719v2\/pub\/prod\//);
+  assert.equal(done.tools[0].name, "gisp_check");
 });
 
 test("маршрут от X до Y: вверх по графу, графам библиотеки и разделам ИТС", async () => {

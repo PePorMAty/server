@@ -133,14 +133,18 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
     // ---------- графы ----------
     async listGraphs({ memberId } = {}) {
       const { rows } = await pool.query(
-        `SELECT g.id, g.content->'meta' AS meta, ${memberId ? "a.role" : "NULL AS role"},
+        `SELECT g.id, g.content->'meta' AS meta, ${memberId ? `a.role,
+                (a.role <> 'owner' OR EXISTS (
+                  SELECT 1 FROM app.graph_access m JOIN app.users u ON u.id = m.user_id
+                  WHERE m.graph_id = g.id AND m.role IN ('editor', 'viewer') AND u.disabled_at IS NULL
+                )) AS shared` : "NULL AS role"},
                 CASE WHEN jsonb_typeof(content->'state'->'leaf_nodes') = 'array'
                      THEN jsonb_array_length(content->'state'->'leaf_nodes') ELSE 0 END AS leaf_count
            FROM app.graphs g ${memberId ? "JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $2" : ""}
            WHERE g.workspace_id = $1 AND g.deleted_at IS NULL ORDER BY g.id`,
         memberId ? [workspaceId, memberId] : [workspaceId],
       );
-      return rows.map((r) => ({ ...metaOf(r.id, { meta: r.meta ?? {} }, r.leaf_count), ...(r.role ? { pilotRole: r.role } : {}) }));
+      return rows.map((r) => ({ ...metaOf(r.id, { meta: r.meta ?? {} }, r.leaf_count), ...(r.role ? { pilotRole: r.role, shared: r.shared } : {}) }));
     },
 
     async getGraph(id) {

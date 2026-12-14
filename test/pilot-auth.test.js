@@ -118,6 +118,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
     return (await result.json()).invite;
   }
   const editorInvite = await invite(editorEmail, "editor");
+  const pendingList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
+  assert.equal(pendingList.find((g) => g.id === id).shared, false);
   const register = (email, token) => send("/auth/register", { method: "POST", body: { name: "Participant", email, password, invite: token } });
   assert.equal((await register(otherEmail, editorInvite)).status, 400);
   const editorRegistration = await register(editorEmail, editorInvite);
@@ -128,7 +130,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const viewer = cookies(await register(viewerEmail, await invite(viewerEmail, "viewer")));
   const ownerList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
   assert.deepEqual(ownerList.map(({ id }) => id).sort(), [legacyId, id, file].sort());
-  assert.deepEqual((await (await send("/graph-files", { cookie: editor })).json()).data.map(({ id, pilotRole }) => [id, pilotRole]), [[id, "editor"]]);
+  assert.deepEqual(ownerList.filter((g) => g.shared).map((g) => [g.id, g.pilotRole]), [[id, "owner"]]);
+  assert.deepEqual((await (await send("/graph-files", { cookie: editor })).json()).data.map(({ id, pilotRole, shared }) => [id, pilotRole, shared]), [[id, "editor", true]]);
   assert.equal((await send(`/auth/graph-access/${id}`, { cookie: editor })).status, 404);
   const members = (await (await send(`/auth/graph-access/${id}`, { cookie: ownerCookies })).json()).data;
   assert.deepEqual(Object.fromEntries(members.map(({ email, role }) => [email, role])), {

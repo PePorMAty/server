@@ -39,6 +39,7 @@ const { readGraphSlice } = require("./graphSlice");
 const { chatSystemPrompt, graphContextText } = require("./prompt");
 const { toolsFor, runTool, readKinds, DEFAULT_KINDS, PROPOSAL_TOOLS } = require("./tools");
 const { prefetchContext } = require("./context");
+const { productsInReply } = require("./mentions");
 const { sourceFootnotes } = require("./citations");
 const { recordChat } = require("./trace");
 
@@ -271,6 +272,7 @@ async function runChat(
       const done = {
         type: "done",
         reply: reply + sourceFootnotes(referenceSources, "Источники из графа и базы", mode === "info" ? 12 : 5) + sourceFootnotes(webSources, "Источники веб-поиска"),
+        graphProducts: productsInReply(slice.products, reply),
         proposals,
         tools,
         usage,

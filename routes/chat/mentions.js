@@ -65,4 +65,25 @@ function mentionedNodes(slice, text, { max = 6 } = {}) {
   };
 }
 
-module.exports = { mentions, mentionedNodes, stemsOf };
+/** Для ссылок название должно встречаться в ответе целой фразой. */
+function productsInReply(products, text, max = 8) {
+  const reply = words(text);
+  const matches = (actual, expected) => actual === expected || (
+    expected.length >= 4 && Math.abs(actual.length - expected.length) <= 3 && actual.startsWith(stem(expected))
+  );
+  const hits = [];
+  for (const product of products) {
+    const label = product.label;
+    const names = [label.replace(/\([^()]*\)/g, " "), ...[...label.matchAll(/\(([^()]+)\)/g)].map((m) => m[1])];
+    const position = Math.min(...names.map((name) => {
+      const phrase = words(name);
+      if (phrase.join("").length < 2) return Infinity;
+      const index = reply.findIndex((_, start) => phrase.every((word, offset) => matches(reply[start + offset] ?? "", word)));
+      return index < 0 ? Infinity : index;
+    }));
+    if (position !== Infinity) hits.push({ position, product });
+  }
+  return hits.sort((a, b) => a.position - b.position).slice(0, max).map(({ product }) => ({ id: product.id, label: product.label }));
+}
+
+module.exports = { mentions, mentionedNodes, productsInReply, stemsOf };
