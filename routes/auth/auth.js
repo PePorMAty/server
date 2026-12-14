@@ -127,9 +127,21 @@ function createPilotAuth({ config, pool }) {
     if (!graphIdOf(graphId) || !["editor", "viewer"].includes(role) || !validEmail(email)) {
       return res.status(400).json({ error: "Укажите граф, почту и роль участника." });
     }
-    const token = await auth.issueInvite({ graphId, email, role, actor: req.pilotUser.id });
-    if (!token) return missingGraph(res);
-    res.status(201).json({ invite: token });
+    const result = await auth.issueInvite({ graphId, email, role, actor: req.pilotUser.id });
+    if (!result) return missingGraph(res);
+    res.status(201).json(result);
+  });
+
+  router.get("/invite-notifications", requireUser, async (req, res) => {
+    res.json({ data: await auth.inviteNotifications(req.pilotUser) });
+  });
+
+  router.post("/invite-notifications/:id/accept", loginAttempts, requireUser, async (req, res) => {
+    const { id } = req.params;
+    if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id) || !await auth.acceptInviteNotification(id, req.pilotUser)) {
+      return res.status(404).json({ error: "Приглашение недоступно или уже принято." });
+    }
+    res.status(204).end();
   });
 
   router.post("/accept-invite", loginAttempts, requireUser, async (req, res) => {

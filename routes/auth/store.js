@@ -1,5 +1,6 @@
 const { SESSION_MS, hashToken, randomToken } = require("./security");
 const { PILOT_WORKSPACE } = require("../../db/graphScopes");
+const INVITE_NOTIFICATION_LIMIT = 100;
 const userView = (user) => ({ id: user.id, name: user.name, email: user.email, siteRole: user.site_role });
 
 async function transaction(pool, run) {
@@ -31,24 +32,24 @@ async function newSession(client, userId) {
   return newRefresh(client, session);
 }
 
-async function inviteOf(db, token, email, forUpdate = false) {
+async function inviteOf(db, hash, email, forUpdate = false) {
   const { rows: [invite] } = await db.query(
-    `SELECT i.graph_id, i.role FROM app.graph_invites i JOIN app.graphs g ON g.id = i.graph_id
+    `SELECT i.token_hash, i.graph_id, i.role FROM app.graph_invites i JOIN app.graphs g ON g.id = i.graph_id
      JOIN app.graph_access a ON a.graph_id = i.graph_id AND a.user_id = i.invited_by AND a.role = 'owner'
      JOIN app.users owner_user ON owner_user.id = i.invited_by AND owner_user.disabled_at IS NULL
      WHERE i.token_hash = $1 AND i.email = $2 AND i.expires_at > now() AND i.accepted_at IS NULL
        AND g.workspace_id = $3 AND g.deleted_at IS NULL${forUpdate ? " FOR UPDATE OF i" : ""}`,
-    [hashToken(token), email, PILOT_WORKSPACE],
+    [hash, email, PILOT_WORKSPACE],
   );
   return invite;
 }
 
-async function consumeInvite(db, token, invite, userId) {
+async function consumeInvite(db, invite, userId) {
   await db.query(
     "INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     [invite.graph_id, userId, invite.role],
   );
-  await db.query("UPDATE app.graph_invites SET accepted_at = now() WHERE token_hash = $1", [hashToken(token)]);
+  await db.query("UPDATE app.graph_invites SET accepted_at = now() WHERE token_hash = $1", [invite.token_hash]);
 }
 
 function createAuthStore(pool) {
@@ -66,18 +67,18 @@ function createAuthStore(pool) {
       return user ? userView(user) : null;
     },
     async activeInvite(token, email) {
-      return Boolean(await inviteOf(pool, token, email));
+      return Boolean(await inviteOf(pool, hashToken(token), email));
     },
     async register({ token, email, name, passwordHash }) {
       return transaction(pool, async (client) => {
-        const invite = await inviteOf(client, token, email, true);
+        const invite = await inviteOf(client, hashToken(token), email, true);
         if (!invite) return null;
         const { rows: [user] } = await client.query(
           `INSERT INTO app.users (email, name, password_hash) VALUES ($1, $2, $3)
            ON CONFLICT (email) DO NOTHING RETURNING id, email, name, site_role`, [email, name, passwordHash],
         );
         if (!user) return null;
-        await consumeInvite(client, token, invite, user.id);
+        await consumeInvite(client, invite, user.id);
         return { user: userView(user), session: await newSession(client, user.id) };
       });
     },
@@ -115,19 +116,64 @@ function createAuthStore(pool) {
     },
     async issueInvite({ graphId, email, role, actor }) {
       const token = randomToken();
-      const { rowCount } = await pool.query(
-        `INSERT INTO app.graph_invites (token_hash, graph_id, email, role, invited_by, expires_at)
-         SELECT $1, g.id, $3, $4, $5, now() + interval '3 days' FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id
-         WHERE g.id = $2 AND g.workspace_id = $6 AND g.deleted_at IS NULL AND a.user_id = $5 AND a.role = 'owner'`,
-        [hashToken(token), graphId, email, role, actor, PILOT_WORKSPACE],
-      );
-      return rowCount ? token : null;
+      const hash = hashToken(token);
+      return transaction(pool, async (client) => {
+        // Сначала проверяем право приглашать. Лента привязана к учётной записи,
+        // её пополнение и ограничение размера сериализуем по адресату.
+        const { rowCount } = await client.query(
+          `INSERT INTO app.graph_invites (token_hash, graph_id, email, role, invited_by, expires_at)
+           SELECT $1, g.id, $3, $4, $5, now() + interval '3 days' FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id
+           WHERE g.id = $2 AND g.workspace_id = $6 AND g.deleted_at IS NULL AND a.user_id = $5 AND a.role = 'owner'`,
+          [hash, graphId, email, role, actor, PILOT_WORKSPACE],
+        );
+        if (!rowCount) return null;
+        const { rows: [recipient] } = await client.query(
+          "SELECT id FROM app.users WHERE email = $1 AND disabled_at IS NULL FOR NO KEY UPDATE", [email],
+        );
+        if (recipient) {
+          await client.query("INSERT INTO app.graph_invite_notifications (user_id, invite_hash, created_at) VALUES ($1, $2, clock_timestamp())", [recipient.id, hash]);
+          await client.query(
+            `DELETE FROM app.graph_invite_notifications WHERE id IN (
+               SELECT id FROM app.graph_invite_notifications WHERE user_id = $1
+               ORDER BY created_at DESC, id DESC OFFSET $2
+             )`, [recipient.id, INVITE_NOTIFICATION_LIMIT],
+          );
+        }
+        return { invite: token, notified: Boolean(recipient) };
+      });
     },
     async acceptInvite(token, user) {
       return transaction(pool, async (client) => {
-        const invite = await inviteOf(client, token, user.email, true);
+        const invite = await inviteOf(client, hashToken(token), user.email, true);
         if (!invite) return false;
-        await consumeInvite(client, token, invite, user.id);
+        await consumeInvite(client, invite, user.id);
+        return true;
+      });
+    },
+    async inviteNotifications(user) {
+      const { rows } = await pool.query(
+        `SELECT n.id, g.name AS "graphName", sender.name AS "senderName", i.role, n.created_at AS "createdAt",
+                CASE WHEN i.accepted_at IS NOT NULL OR m.user_id IS NOT NULL THEN 'accepted'
+                     WHEN i.expires_at <= now() OR sender.disabled_at IS NOT NULL OR a.user_id IS NULL THEN 'expired'
+                     ELSE 'pending' END AS status
+         FROM app.graph_invite_notifications n JOIN app.graph_invites i ON i.token_hash = n.invite_hash
+         JOIN app.graphs g ON g.id = i.graph_id JOIN app.users sender ON sender.id = i.invited_by
+         LEFT JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = i.invited_by AND a.role = 'owner'
+         LEFT JOIN app.graph_access m ON m.graph_id = g.id AND m.user_id = n.user_id
+         WHERE n.user_id = $1 AND i.email = $2 AND g.workspace_id = $3 AND g.deleted_at IS NULL
+         ORDER BY n.created_at DESC, n.id DESC LIMIT $4`, [user.id, user.email, PILOT_WORKSPACE, INVITE_NOTIFICATION_LIMIT],
+      );
+      return rows;
+    },
+    async acceptInviteNotification(id, user) {
+      return transaction(pool, async (client) => {
+        const { rows: [notification] } = await client.query(
+          "SELECT invite_hash FROM app.graph_invite_notifications WHERE id = $1 AND user_id = $2", [id, user.id],
+        );
+        if (!notification) return false;
+        const invite = await inviteOf(client, notification.invite_hash, user.email, true);
+        if (!invite) return false;
+        await consumeInvite(client, invite, user.id);
         return true;
       });
     },

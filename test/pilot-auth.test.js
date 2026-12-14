@@ -9,6 +9,7 @@ const { lockTestDb } = require("./helpers/pg");
 const { migrate } = require("../db/migrate");
 const { PILOT_WORKSPACE } = require("../db/graphScopes");
 const { createPilotAuth } = require("../routes/auth/auth");
+const { createAuthStore } = require("../routes/auth/store");
 const { hashPassword, configFromEnv } = require("../routes/auth/security");
 const { createPgStore, setStore } = require("../routes/graph-files/store");
 const { indexGraph } = require("../routes/knowledge/graphIndex");
@@ -115,7 +116,9 @@ test("приглашения, JWT, ротация и доступ к пилот�
   async function invite(email, role) {
     const result = await send("/auth/invites", { method: "POST", cookie: ownerCookies, body: { graphId: id, email, role } });
     assert.equal(result.status, 201);
-    return (await result.json()).invite;
+    const { invite: token, notified } = await result.json();
+    assert.equal(notified, false);
+    return token;
   }
   const editorInvite = await invite(editorEmail, "editor");
   const pendingList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
@@ -147,6 +150,36 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await send(graph, { method: "PUT", cookie: editor, body: { nodes: [], edges: [], version: 1 } })).status, 409);
   assert.equal((await send(graph + "/bookmarks/p", { method: "PUT", cookie: editor, body: { label: "Узел" } })).status, 201);
   assert.equal((await send(graph, { method: "PATCH", from: "https://other.example.test", cookie: editor, body: { name: "forbidden" } })).status, 403);
+
+  const inboxPath = "/auth/invite-notifications";
+  const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
+  const issued = await send("/auth/invites", { method: "POST", cookie: ownerCookies, body: { graphId: legacyId, email: otherEmail, role: "viewer" } });
+  assert.equal(issued.status, 201);
+  assert.equal((await issued.json()).notified, true);
+  assert.equal((await send(inboxPath)).status, 401);
+  assert.deepEqual(await inbox(viewer), []);
+  const [notice] = await inbox(otherCookies);
+  assert.deepEqual({ name: notice.graphName, sender: notice.senderName, status: notice.status }, { name: "Существующий граф", sender: "Owner", status: "pending" });
+  assert.equal(Object.hasOwn(notice, "token"), false);
+  const acceptPath = `${inboxPath}/${notice.id}/accept`;
+  assert.equal((await send(acceptPath, { method: "POST", cookie: viewer })).status, 404);
+  assert.equal((await send(`/graph-files/${legacyId}`, { cookie: otherCookies })).status, 404);
+  assert.equal((await send(acceptPath, { method: "POST", cookie: otherCookies, from: "https://other.example.test" })).status, 403);
+  assert.equal((await send(acceptPath, { method: "POST", cookie: otherCookies })).status, 204);
+  assert.equal((await send(acceptPath, { method: "POST", cookie: otherCookies })).status, 404);
+  assert.equal((await (await send(`/graph-files/${legacyId}`, { cookie: otherCookies })).json()).pilotRole, "viewer");
+  assert.equal((await inbox(otherCookies))[0].status, "accepted");
+
+  const auth = createAuthStore(pool);
+  for (let index = 0; index < 25; index++) {
+    const args = { graphId: id, email: otherEmail, role: "viewer", actor: owner.id };
+    await Promise.all(Array.from({ length: 4 }, () => auth.issueInvite(args)));
+  }
+  const retained = await inbox(otherCookies);
+  assert.equal(retained.length, 100);
+  assert.ok(retained.every((item) => item.id !== notice.id && item.status === "pending"));
+  const { rows: [notificationCount] } = await pool.query("SELECT count(*)::int AS count FROM app.graph_invite_notifications WHERE user_id = (SELECT id FROM app.users WHERE email = $1)", [otherEmail]);
+  assert.equal(notificationCount.count, 100);
 
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
   assert.equal(rotated.status, 200);
