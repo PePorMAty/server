@@ -30,7 +30,9 @@ async function copyGraph(pool, sourceId, ownerEmail, name) {
     const { rows: [owner] } = await client.query("SELECT id FROM app.users WHERE email = $1 AND disabled_at IS NULL", [ownerEmail]);
     if (!owner) throw new Error("Активный владелец с такой почтой не найден.");
     const { rows: [original] } = await client.query(
-      "SELECT content, name, node_count FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL", [sourceId, LIBRARY_WORKSPACE],
+      `SELECT content, name, node_count FROM app.graphs g WHERE id = $1 AND deleted_at IS NULL AND
+       (g.workspace_id = $2 OR EXISTS (SELECT 1 FROM app.graph_access a WHERE a.graph_id = g.id AND a.user_id = $3 AND a.role = 'owner'))`,
+      [sourceId, LIBRARY_WORKSPACE, owner.id],
     );
     if (!original) throw new Error("Граф библиотеки не найден.");
     const title = name || `${original.name} · пилот`;
@@ -55,6 +57,25 @@ async function disableUser(pool, email) {
   console.log("Учётная запись и её сессии отключены.");
 }
 
+async function claimLibrary(pool, email) {
+  if (!validEmail(email)) throw new Error("Укажите почту администратора.");
+  const count = await transaction(pool, async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(91650378)");
+    const { rows: [admin] } = await client.query(
+      "SELECT id FROM app.users WHERE email = $1 AND site_role = 'admin' AND disabled_at IS NULL", [email],
+    );
+    if (!admin) throw new Error("Активный администратор с такой почтой не найден.");
+    const { rowCount } = await client.query(
+      `INSERT INTO app.graph_access (graph_id, user_id, role)
+       SELECT g.id, $1, 'owner' FROM app.graphs g WHERE g.workspace_id = $2
+         AND NOT EXISTS (SELECT 1 FROM app.graph_access a WHERE a.graph_id = g.id AND a.role = 'owner')
+       ON CONFLICT (graph_id, user_id) DO UPDATE SET role = 'owner'`, [admin.id, PILOT_WORKSPACE],
+    );
+    return rowCount;
+  });
+  console.log(`Графов назначено администратору: ${count}.`);
+}
+
 const [, , command, first, second, third] = process.argv;
 const pool = getPool();
 (async () => {
@@ -62,7 +83,8 @@ const pool = getPool();
     if (command === "add-admin") await addAdmin(pool, emailOf(first), nameOf(second));
     else if (command === "copy-graph") await copyGraph(pool, first, emailOf(second), nameOf(third));
     else if (command === "disable-user") await disableUser(pool, emailOf(first));
-    else throw new Error("Команды: add-admin <почта> <имя>, copy-graph <ID> <почта> [имя], disable-user <почта>.");
+    else if (command === "claim-library") await claimLibrary(pool, emailOf(first));
+    else throw new Error("Команды: add-admin <почта> <имя>, copy-graph <ID> <почта> [имя], disable-user <почта>, claim-library <почта>.");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

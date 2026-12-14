@@ -109,7 +109,7 @@ router.get("/", async (req, res) => {
   try {
     // Отдаём только мету, без узлов: библиотека грузит граф целиком лишь для
     // выбранной строки.
-    res.json({ success: true, data: await requestStore(req).listGraphs() });
+    res.json({ success: true, data: await requestStore(req).listGraphs({ memberId: req.actor }) });
   } catch (e) {
     console.error("List graphs error:", e);
     res.status(500).json({ error: "Failed to read graphs" });

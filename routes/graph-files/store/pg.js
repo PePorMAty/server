@@ -19,7 +19,7 @@
 
 const { ConflictError, metaOf, versionOf, nodeCount } = require("./common");
 const { HISTORY_LIMIT } = require("./files");
-const { LIBRARY_WORKSPACE } = require("../../../db/graphScopes");
+const { LIBRARY_WORKSPACE, PILOT_WORKSPACE } = require("../../../db/graphScopes");
 
 const json = (v) => JSON.stringify(v);
 
@@ -159,11 +159,16 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
 
     async createGraph(id, content, { actor = null } = {}) {
       const next = { ...content, meta: { ...(content.meta ?? {}), version: 1 } };
-      await pool.query(
-        `INSERT INTO app.graphs (id, name, content, node_count, version, created_by, updated_by, workspace_id)
-         VALUES ($1, $2, $3::jsonb, $4, 1, $5, $5, $6)`,
-        [id, String(next.meta.name ?? id), json(next), nodeCount(next), actor, workspaceId],
-      );
+      await tx(async (client) => {
+        await client.query(
+          `INSERT INTO app.graphs (id, name, content, node_count, version, created_by, updated_by, workspace_id)
+           VALUES ($1, $2, $3::jsonb, $4, 1, $5, $5, $6)`,
+          [id, String(next.meta.name ?? id), json(next), nodeCount(next), actor, workspaceId],
+        );
+        if (workspaceId === PILOT_WORKSPACE) await client.query(
+          "INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, 'owner')", [id, actor],
+        );
+      }, id);
       scheduleReindex(id);
       return { id, content: next, version: 1 };
     },
