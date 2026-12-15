@@ -48,6 +48,18 @@ function readChange(raw) {
           typeof fields[key] === "string" && fields[key].length <= (key === "label" ? 1000 : 100_000))) return null;
       return { ...header, nodeId, fields };
     }
+    case "fill_card": {
+      const { nodeId, expectedLabel, card, cardKind, label } = raw;
+      if (!validId(nodeId) || typeof expectedLabel !== "string" || expectedLabel.length > 1000 ||
+          !card || typeof card !== "object" || Array.isArray(card) ||
+          (cardKind !== undefined && (typeof cardKind !== "string" || cardKind.length > 80)) ||
+          (label !== undefined && (typeof label !== "string" || !label.trim() || label.length > 160))) return null;
+      const fields = Object.entries(card);
+      if (!fields.length || fields.length > 50 || !fields.every(([key, value]) => key.length > 0 && key.length <= 120 &&
+          !["__proto__", "constructor", "prototype"].includes(key) && typeof value === "string" && value.length <= 12_000) ||
+          JSON.stringify(card).length > 96_000) return null;
+      return { ...header, nodeId, expectedLabel, card, cardKind, label };
+    }
     case "remove_edge":
       return validId(raw.edgeId) ? { ...header, edgeId: raw.edgeId } : null;
     case "connect": {
@@ -162,6 +174,22 @@ function applyChange(graph, change) {
       return {
         graph: { ...graph, nodes: nodes.map((node) => node.id === change.nodeId ? { ...node, data: renamedData(node.data, change.fields) } : node) },
         change: { kind: change.kind, nodeId: change.nodeId, fields: change.fields },
+      };
+    }
+    case "fill_card": {
+      const node = nodes.find(({ id }) => id === change.nodeId);
+      if (!node || !["product", "transformation"].includes(node.type) ||
+          String(node.data?.label ?? "") !== change.expectedLabel) return null;
+      const fields = {
+        productCard: change.card,
+        productCardKind: change.cardKind ?? node.type,
+        productCardStatus: "succeeded",
+        productCardError: null,
+        ...(node.type === "transformation" && change.label && { label: change.label }),
+      };
+      return {
+        graph: { ...graph, nodes: nodes.map((item) => item.id === node.id ? { ...item, data: renamedData(item.data, fields) } : item) },
+        change: { kind: change.kind, nodeId: node.id, fields },
       };
     }
     case "remove_edge":
