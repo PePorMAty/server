@@ -105,6 +105,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   });
   const cookies = (res) => res.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
   const login = (email) => send("/auth/login", { method: "POST", body: { email, password } });
+  const toggleSync = (cookie, enabled) => send(access + "/live-sync", { method: "POST", cookie, body: { enabled } });
   assert.equal((await send(graph)).status, 401);
   assert.equal((await send(`/graph-files/ignored%2F${id}/bookmarks`)).status, 401);
   assert.equal((await send("/graph-files")).status, 401);
@@ -144,6 +145,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await editorRegistration.json()).user.siteRole, "user");
   assert.equal((await register(editorEmail, editorInvite)).status, 400);
   const editor = cookies(editorRegistration);
+  assert.equal((await (await send(graph, { cookie: editor })).json()).liveSync, true);
+  assert.equal((await toggleSync(ownerCookies, false)).status, 200);
   const viewer = cookies(await register(viewerEmail, await invite(viewerEmail, "viewer")));
   const ownerList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
   assert.deepEqual(ownerList.map(({ id }) => id).sort(), [legacyId, id, file].sort());
@@ -165,8 +168,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await send(graph + "/bookmarks/p", { method: "PUT", cookie: editor, body: { label: "Узел" } })).status, 201);
   assert.equal((await send(graph, { method: "PATCH", from: "https://other.example.test", cookie: editor, body: { name: "forbidden" } })).status, 403);
 
-  const connect = (cookie, after) => {
-    const stream = new WebSocket(`ws://127.0.0.1:${server.address().port}/api/graph-files/live-events?id=${id}&after=${after}`, { headers: { Origin: origin, Cookie: cookie } });
+  const connect = (cookie, after, protocol = "2") => {
+    const stream = new WebSocket(`ws://127.0.0.1:${server.address().port}/api/graph-files/live-events?id=${id}&after=${after}&protocol=${protocol}`, { headers: { Origin: origin, Cookie: cookie } });
     sockets.push(stream);
     return stream;
   };
@@ -183,7 +186,6 @@ test("приглашения, JWT, ротация и доступ к пилот�
     stream.on("message", onMessage);
   });
   const done = (messages) => messages.some((message) => message.type === "ready");
-  const toggleSync = (cookie, enabled) => send(access + "/live-sync", { method: "POST", cookie, body: { enabled } });
   assert.equal((await (await send(graph, { cookie: editor })).json()).liveSync, false);
   assert.deepEqual((await (await send(access, { cookie: ownerCookies })).json()).liveSync, { enabled: false, available: true });
   assert.equal((await toggleSync(editor, true)).status, 404);
@@ -231,6 +233,46 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(afterDisable.meta.version, 4);
   assert.equal(afterDisable.graph.nodes.length, 2);
   assert.equal((await toggleSync(ownerCookies, true)).status, 200);
+
+  const viewerStream = connect(viewer, 4);
+  const legacyStream = connect(viewer, 4, "1");
+  await Promise.all([waitForMessages(viewerStream, done), waitForMessages(legacyStream, done)]);
+  const legacySnapshot = waitForMessages(legacyStream, (messages) => messages.some(({ type }) => type === "snapshot"));
+  const edit = async (input) => {
+    const operation = { id: randomUUID(), ...input };
+    const received = waitForMessages(viewerStream, (messages) => collectNodes(messages).length > 0);
+    const response = await add(editor, operation);
+    assert.equal(response.status, 200);
+    const committed = await response.json();
+    assert.deepEqual(collectNodes(await received), [committed]);
+    return { operation, ...committed };
+  };
+  const move = { kind: "move_nodes", moves: [{ id: first.id, position: { x: 90, y: 120 } }] };
+  assert.equal((await add(viewer, { id: randomUUID(), ...move })).status, 403);
+  const moved = await edit(move);
+  assert.deepEqual(await legacySnapshot, [{ type: "snapshot" }]);
+  assert.deepEqual(await (await add(editor, moved.operation)).json(), { version: moved.version, change: moved.change });
+  assert.equal((await add(editor, { ...moved.operation, moves: [{ id: first.id, position: { x: 1, y: 2 } }] })).status, 409);
+  await edit({ kind: "edit_card", nodeId: first.id, fields: { label: "Новое имя", description: "Новое описание" } });
+  const direct = await edit({ kind: "connect", source: first.id, target: second.id });
+  const newProduct = newNode("product");
+  const stub = await edit({
+    kind: "connect", source: first.id, target: newProduct.id, viaTransformation: true, newNode: newProduct,
+  });
+  assert.equal(stub.change.addedNodes.length, 2);
+  assert.equal(stub.change.addedEdges.length, 2);
+  const linked = await edit({ kind: "connect", source: newProduct.id, target: second.id, replaceEdgeId: direct.change.addedEdges[0].id });
+  assert.equal(linked.change.addedEdges[0].source, newProduct.id);
+  await edit({ kind: "remove_edge", edgeId: linked.change.addedEdges[0].id });
+  const removed = await edit({ kind: "remove_nodes", ids: stub.change.addedNodes.map((node) => node.id) });
+  const edited = await (await send(graph, { cookie: viewer })).json();
+  assert.equal(edited.meta.version, removed.version);
+  assert.deepEqual(edited.graph.edges, []);
+  const firstEdited = edited.graph.nodes.find((node) => node.id === first.id);
+  assert.deepEqual(firstEdited.position, { x: 90, y: 120 });
+  assert.equal(firstEdited.data.label, "Новое имя");
+  assert.equal(firstEdited.data.description, "Новое описание");
+  assert.equal((await add(editor, { id: randomUUID(), kind: "edit_card", nodeId: newProduct.id, fields: { label: "Удалённый" } })).status, 409);
 
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
@@ -286,7 +328,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(remaining.pilotRole, "owner");
   assert.equal(remaining.shared, false);
   const stillSaved = await (await send(graph, { cookie: ownerCookies })).json();
-  assert.equal(stillSaved.meta.version, 4);
+  assert.equal(stillSaved.meta.version, removed.version);
   assert.equal(stillSaved.graph.nodes.length, 2);
 
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
