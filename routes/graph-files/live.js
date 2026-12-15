@@ -3,30 +3,17 @@ const { WebSocket, WebSocketServer } = require("ws");
 const { accessClaims } = require("../auth/security");
 const { PILOT_WORKSPACE, liveSyncAvailable } = require("../../db/graphScopes");
 const { safeId } = require("./utils");
+const { readNewNode, readChange } = require("./liveChanges");
 
 const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
-const ID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-
-function readNewNode(raw) {
-  const { id, type, position, label } = raw ?? {};
-  if (typeof id !== "string" || !ID.test(id) || !["product", "transformation"].includes(type)) return null;
-  if (![position?.x, position?.y].every((n) => Number.isFinite(n) && Math.abs(n) <= 1_000_000)) return null;
-  if (label !== undefined && (typeof label !== "string" || label.length > 200)) return null;
-  return {
-    id: id.toLowerCase(), type, position: { x: position.x, y: position.y }, sourcePosition: "bottom", targetPosition: "top",
-    data: {
-      label: label?.trim() || (type === "product" ? "Новый продукт" : "Новое преобразование"),
-      description: "", ...(type === "product" ? { isUserAdded: true } : {}),
-    },
-  };
-}
+const operationOf = ({ version, node, change }) => ({ version, ...(node ? { node } : { change }) });
 
 async function readPage(pool, id, after, claims) {
   const { rows: [row] } = await pool.query(
     `SELECT g.version, g.live_sync,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
-          SELECT version, node FROM app.graph_operations
+          SELECT version, node, change FROM app.graph_operations
           WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
         ) p) AS operations
      FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $3
@@ -46,15 +33,17 @@ function createGraphLive({ config, pool }) {
   router.post("/:id/live-operations", async (req, res) => {
     const { id } = req.params;
     if (!req.liveSync) return res.status(404).json({ error: "Совместное редактирование недоступно." });
-    const node = readNewNode(req.body);
-    if (!node) return res.status(400).json({ error: "Проверьте параметры нового узла." });
-    const saved = await req.graphStore.addLiveNode(id, node, req.actor);
+    const node = req.body?.kind === undefined ? readNewNode(req.body) : null;
+    const request = node ? null : readChange(req.body);
+    if (!node && !request) return res.status(400).json({ error: "Недопустимые параметры правки графа." });
+    const saved = await req.graphStore.applyLiveOperation(id, { id: (node ?? request).id, node, request }, req.actor);
     if (!saved) return res.status(404).json({ error: "Граф недоступен." });
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
+    if (saved.error === "stale_change") return res.status(409).json({ error: "Правка больше неприменима. Проверьте текущее состояние графа." });
     for (const refresh of rooms.get(id) ?? []) void refresh();
-    res.json({ version: saved.version, node });
+    res.json(operationOf(saved));
   });
 
   function attach(server) {
@@ -74,11 +63,12 @@ function createGraphLive({ config, pool }) {
         return reject("404 Not Found");
       }
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
-      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims));
+      const supportsChanges = url.searchParams.get("protocol") === "2";
+      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, supportsChanges));
     });
   }
 
-  function subscribe(ws, id, start, claims) {
+  function subscribe(ws, id, start, claims, supportsChanges) {
     let cursor = start;
     let busy = false;
     let queued = false;
@@ -100,14 +90,14 @@ function createGraphLive({ config, pool }) {
         const operations = page.operations ?? [];
         const version = Number(page.version);
         const gap = cursor > version || (cursor < version && (!operations.length || operations.some((op, i) => Number(op.version) !== cursor + i + 1)));
-        if (gap) {
+        if (gap || (!supportsChanges && operations.some((op) => op.change))) {
           ws.send(JSON.stringify({ type: "snapshot" }));
           ws.close(4009);
           return;
         }
         if (ws.bufferedAmount > 256 * 1024) { ws.terminate(); return; }
         if (operations.length) {
-          ws.send(JSON.stringify({ type: "operations", operations }));
+          ws.send(JSON.stringify({ type: "operations", operations: operations.map(operationOf) }));
           cursor = Number(operations.at(-1).version);
           queued ||= cursor < version;
         }

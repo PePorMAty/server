@@ -50,11 +50,18 @@ async function inviteOf(db, hash, email, forUpdate = false) {
 const lockGraph = (db, id) => db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [id]);
 
 async function consumeInvite(db, invite, userId) {
-  await db.query(
+  const { rowCount: joined } = await db.query(
     "INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     [invite.graph_id, userId, invite.role],
   );
   await db.query("UPDATE app.graph_invites SET accepted_at = now() WHERE token_hash = $1", [invite.token_hash]);
+  if (joined) await db.query(
+    `UPDATE app.graphs g SET live_sync = true
+     WHERE g.id = $1 AND NOT g.live_sync AND NOT EXISTS (
+       SELECT 1 FROM app.graph_access a WHERE a.graph_id = g.id AND a.role <> 'owner' AND a.user_id <> $2
+     )`,
+    [invite.graph_id, userId],
+  );
 }
 
 function createAuthStore(pool) {

@@ -1,0 +1,170 @@
+const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const CARD_FIELDS = ["label", "description", "aggregatedDescription"];
+const MAX_NODES = 2000;
+const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 512;
+const validPosition = (position) => [position?.x, position?.y].every((n) => Number.isFinite(n) && Math.abs(n) <= 1_000_000);
+const positionOf = ({ x, y }) => ({ x, y });
+
+function readNewNode(raw) {
+  const { id, type, position, label } = raw ?? {};
+  if (typeof id !== "string" || !UUID.test(id) || !["product", "transformation"].includes(type)) return null;
+  if (!validPosition(position)) return null;
+  if (label !== undefined && (typeof label !== "string" || label.length > 200)) return null;
+  return {
+    id: id.toLowerCase(), type, position: positionOf(position), sourcePosition: "bottom", targetPosition: "top",
+    data: {
+      label: label?.trim() || (type === "product" ? "Новый продукт" : "Новое преобразование"),
+      description: "", ...(type === "product" ? { isUserAdded: true } : {}),
+    },
+  };
+}
+
+function readChange(raw) {
+  const { id, kind } = raw ?? {};
+  if (typeof id !== "string" || !UUID.test(id)) return null;
+  const header = { id: id.toLowerCase(), kind };
+  switch (kind) {
+    case "remove_nodes": {
+      const { ids } = raw;
+      if (!Array.isArray(ids) || !ids.length || ids.length > MAX_NODES || !ids.every(validId)) return null;
+      return { ...header, ids: [...new Set(ids)] };
+    }
+    case "move_nodes": {
+      const { moves } = raw;
+      if (!Array.isArray(moves) || !moves.length || moves.length > MAX_NODES ||
+          !moves.every((move) => validId(move?.id) && validPosition(move.position)) ||
+          new Set(moves.map((move) => move.id)).size !== moves.length) return null;
+      return { ...header, moves: moves.map(({ id, position }) => ({ id, position: positionOf(position) })) };
+    }
+    case "edit_card": {
+      const { nodeId, fields } = raw;
+      if (!validId(nodeId) || !fields || typeof fields !== "object" || Array.isArray(fields)) return null;
+      const keys = Object.keys(fields);
+      if (!keys.length || !keys.every((key) => CARD_FIELDS.includes(key) &&
+          typeof fields[key] === "string" && fields[key].length <= (key === "label" ? 1000 : 100_000))) return null;
+      return { ...header, nodeId, fields };
+    }
+    case "remove_edge":
+      return validId(raw.edgeId) ? { ...header, edgeId: raw.edgeId } : null;
+    case "connect": {
+      const { source, target, sourceHandle, targetHandle, viaTransformation, replaceEdgeId, newNode } = raw;
+      if (!validId(source) || !validId(target) || source === target ||
+          (sourceHandle != null && !["bottom", "top-source"].includes(sourceHandle)) ||
+          (targetHandle != null && !["top", "bottom-target"].includes(targetHandle)) ||
+          (viaTransformation !== undefined && typeof viaTransformation !== "boolean") ||
+          (replaceEdgeId !== undefined && (!validId(replaceEdgeId) || viaTransformation || newNode !== undefined))) return null;
+      const node = newNode === undefined ? null : readNewNode(newNode);
+      if (newNode !== undefined && (!node || (node.id !== source && node.id !== target))) return null;
+      return { ...header, source, target, sourceHandle: sourceHandle ?? "bottom", targetHandle: targetHandle ?? "top",
+        viaTransformation: viaTransformation === true, replaceEdgeId: replaceEdgeId ?? null, newNode: node };
+    }
+    default:
+      return null;
+  }
+}
+
+function renamedData(data, fields) {
+  const next = { ...data, ...fields };
+  if (fields.label !== undefined && fields.label !== data?.label) {
+    if (next.productIdSource === "dictionary") {
+      delete next.productId;
+      delete next.productIdSource;
+      delete next.productIdVersion;
+    } else if (!next.productId) {
+      delete next.productIdVersion;
+    }
+  }
+  return next;
+}
+
+const links = (edge, a, b) => (edge.source === a && edge.target === b) || (edge.source === b && edge.target === a);
+const pathExists = (edges, from, to) => {
+  const middle = new Set(edges.filter((edge) => edge.source === from).map((edge) => edge.target));
+  return edges.some((edge) => middle.has(edge.source) && edge.target === to);
+};
+
+function connect(graph, change) {
+  const { id, source, target, sourceHandle, targetHandle, viaTransformation, replaceEdgeId, newNode } = change;
+  const { nodes, edges } = graph;
+  const old = replaceEdgeId && edges.find((edge) => edge.id === replaceEdgeId);
+  if (replaceEdgeId && !old) return null;
+  const remaining = old ? edges.filter((edge) => edge.id !== old.id) : edges;
+  if (remaining.some((edge) => links(edge, source, target))) return null;
+  const addedNodes = newNode ? [newNode] : [];
+  if (newNode && nodes.some((node) => node.id === newNode.id)) return null;
+  const sourceNode = newNode?.id === source ? newNode : nodes.find((node) => node.id === source);
+  const targetNode = newNode?.id === target ? newNode : nodes.find((node) => node.id === target);
+  if (!sourceNode || !targetNode) return null;
+
+  let addedEdges;
+  if (viaTransformation) {
+    if (sourceNode.type !== "product" || targetNode.type !== "product" ||
+        pathExists(edges, source, target) || pathExists(edges, target, source)) return null;
+    const stubId = `tr-stub::${id}`;
+    const label = String(targetNode.data?.label ?? "").trim();
+    const a = sourceNode.position ?? { x: 0, y: 0 };
+    const b = targetNode.position ?? { x: 0, y: 0 };
+    addedNodes.push({
+      id: stubId, type: "transformation", position: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      sourcePosition: "bottom", targetPosition: "top",
+      data: { label: label ? `Преобразование к новому продукту (${label})` : "Преобразование к новому продукту", description: "" },
+    });
+    addedEdges = [
+      { id: `${stubId}::in`, source, target: stubId, data: { tFlow: "in" } },
+      { id: `${stubId}::out`, source: stubId, target, data: { tFlow: "out" } },
+    ].map((edge) => ({ ...edge, sourceHandle: "bottom", targetHandle: "top", type: "straight" }));
+  } else {
+    const product = [sourceNode, targetNode].find((node) => node.type === "product");
+    const transformation = [sourceNode, targetNode].find((node) => node.type === "transformation");
+    const data = { ...old?.data };
+    if (product && transformation) {
+      data.tFlow ??= (product.position?.y ?? 0) <= (transformation.position?.y ?? 0) ? "in" : "out";
+    } else {
+      delete data.tFlow;
+    }
+    addedEdges = [{
+      ...old, id: old?.id ?? `edge-live::${id}`, source, target, sourceHandle, targetHandle, type: "straight", data,
+    }];
+  }
+  const removedEdges = old ? [old.id] : [];
+  return {
+    graph: { ...graph, nodes: [...nodes, ...addedNodes], edges: [...remaining, ...addedEdges] },
+    change: { kind: "connect", addedNodes, addedEdges, removedEdges },
+  };
+}
+
+function applyChange(graph, change) {
+  const { nodes, edges } = graph;
+  switch (change.kind) {
+    case "remove_nodes": {
+      const ids = new Set(change.ids);
+      return {
+        graph: { ...graph, nodes: nodes.filter((node) => !ids.has(node.id)), edges: edges.filter((edge) => !ids.has(edge.source) && !ids.has(edge.target)) },
+        change: { kind: change.kind, ids: change.ids },
+      };
+    }
+    case "move_nodes": {
+      const moves = new Map(change.moves.map(({ id, position }) => [id, position]));
+      if (!nodes.some((node) => moves.has(node.id))) return null;
+      return {
+        graph: { ...graph, nodes: nodes.map((node) => moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node) },
+        change: { kind: change.kind, moves: change.moves },
+      };
+    }
+    case "edit_card": {
+      if (!nodes.some((node) => node.id === change.nodeId)) return null;
+      return {
+        graph: { ...graph, nodes: nodes.map((node) => node.id === change.nodeId ? { ...node, data: renamedData(node.data, change.fields) } : node) },
+        change: { kind: change.kind, nodeId: change.nodeId, fields: change.fields },
+      };
+    }
+    case "remove_edge":
+      return { graph: { ...graph, edges: edges.filter((edge) => edge.id !== change.edgeId) }, change: { kind: change.kind, edgeId: change.edgeId } };
+    case "connect":
+      return connect(graph, change);
+    default:
+      return null;
+  }
+}
+
+module.exports = { readNewNode, readChange, applyChange };
