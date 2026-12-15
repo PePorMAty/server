@@ -39,7 +39,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   });
   const pool = new Pool({ connectionString: pgUrl, max: 5 });
   const unlock = await lockTestDb(pool);
-  const id = `pilot-${randomUUID()}.json`;
+  const id = `shared-${randomUUID()}.json`;
   const legacyId = `legacy-${randomUUID()}.json`;
   const orphanId = `orphan-${randomUUID()}.json`;
   const createdIds = [id, legacyId, orphanId];
@@ -97,6 +97,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   await new Promise((resolve) => server.once("listening", resolve));
   const base = `http://127.0.0.1:${server.address().port}/api`;
   const graph = `/graph-files/${id}`;
+  const access = `/auth/graph-access/${id}`;
   const send = (path, { method = "GET", body, cookie, from = origin } = {}) => fetch(base + path, {
     method,
     headers: { Origin: from, ...(cookie ? { Cookie: cookie } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
@@ -181,9 +182,17 @@ test("приглашения, JWT, ротация и доступ к пилот�
     };
     stream.on("message", onMessage);
   });
+  const done = (messages) => messages.some((message) => message.type === "ready");
+  const toggleSync = (cookie, enabled) => send(access + "/live-sync", { method: "POST", cookie, body: { enabled } });
+  assert.equal((await (await send(graph, { cookie: editor })).json()).liveSync, false);
+  assert.deepEqual((await (await send(access, { cookie: ownerCookies })).json()).liveSync, { enabled: false, available: true });
+  assert.equal((await toggleSync(editor, true)).status, 404);
+  assert.equal((await toggleSync(ownerCookies, "true")).status, 400);
+  assert.equal((await once(connect(ownerCookies, 2), "close"))[0], 4404);
+  assert.deepEqual(await (await toggleSync(ownerCookies, true)).json(), { enabled: true, available: true });
+  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: "editor", liveSync: true });
   const ownerStream = connect(ownerCookies, 2);
   const editorStream = connect(editor, 2);
-  const done = (messages) => messages.some((message) => message.type === "ready");
   await Promise.all([waitForMessages(ownerStream, done), waitForMessages(editorStream, done)]);
   const unauthorized = connect(otherCookies, 2);
   assert.equal((await once(unauthorized, "close"))[0], 4403);
@@ -212,6 +221,16 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const snapshot = await waitForMessages(connect(viewer, 1), (messages) => messages.some(({ type }) => type === "snapshot"));
   assert.deepEqual(snapshot, [{ type: "snapshot" }]);
   assert.equal((await send(graph, { method: "PUT", cookie: editor, body: { nodes: [], edges: [], version: 2 } })).status, 409);
+
+  const disabled = once(editorStream, "close");
+  assert.deepEqual(await (await toggleSync(ownerCookies, false)).json(), { enabled: false, available: true });
+  assert.equal((await add(editor, newNode("product"))).status, 404);
+  assert.equal((await disabled)[0], 4404);
+  const afterDisable = await (await send(graph, { cookie: editor })).json();
+  assert.equal(afterDisable.liveSync, false);
+  assert.equal(afterDisable.meta.version, 4);
+  assert.equal(afterDisable.graph.nodes.length, 2);
+  assert.equal((await toggleSync(ownerCookies, true)).status, 200);
 
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
@@ -243,13 +262,12 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const { rows: [notificationCount] } = await pool.query("SELECT count(*)::int AS count FROM app.graph_invite_notifications WHERE user_id = (SELECT id FROM app.users WHERE email = $1)", [otherEmail]);
   assert.equal(notificationCount.count, 100);
 
-  const access = `/auth/graph-access/${id}`;
   const editorId = members.find((member) => member.role === "editor").id;
   const manage = (cookie, path, body = {}) => send(path, { method: "POST", cookie, body });
   assert.equal((await manage(editor, access + "/revoke-all")).status, 404);
   assert.equal((await manage(ownerCookies, access + "/" + owner.id, { role: null })).status, 404);
   assert.equal((await manage(ownerCookies, access + "/" + editorId, { role: "viewer" })).status, 204);
-  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: "viewer" });
+  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: "viewer", liveSync: true });
   assert.equal((await send(graph, { cookie: editor })).status, 200);
   assert.equal((await add(editor, newNode("product"))).status, 403);
   assert.equal((await send(graph, { cookie: editor, method: "PUT", body: { nodes: [], edges: [], version: 4 } })).status, 403);
@@ -263,7 +281,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await manage(ownerCookies, access + "/revoke-all")).status, 204);
   assert.equal((await manage(otherCookies, `${inboxPath}/${pending.id}/accept`)).status, 404);
   assert.equal((await send(graph, { cookie: viewer })).status, 404);
-  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: null });
+  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: null, liveSync: false });
   const remaining = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data.find((g) => g.id === id);
   assert.equal(remaining.pilotRole, "owner");
   assert.equal(remaining.shared, false);

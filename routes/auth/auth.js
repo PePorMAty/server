@@ -1,5 +1,5 @@
 const express = require("express");
-const { PILOT_WORKSPACE } = require("../../db/graphScopes");
+const { PILOT_WORKSPACE, liveSyncAvailable } = require("../../db/graphScopes");
 const { safeId } = require("../graph-files/utils");
 const { createPgStore } = require("../graph-files/store/pg");
 const { createAuthStore } = require("./store");
@@ -117,15 +117,26 @@ function createPilotAuth({ config, pool }) {
 
   router.get("/graph-access/:id", requireUser, async (req, res) => {
     const graphId = graphIdOf(req.params.id);
-    const data = graphId && await auth.graphMembers(graphId, req.pilotUser.id);
-    if (!data) return missingGraph(res);
-    res.json({ data });
+    const sharing = graphId && await auth.graphSharing(graphId, req.pilotUser.id);
+    if (!sharing) return missingGraph(res);
+    res.json({ data: sharing.members, liveSync: { enabled: sharing.liveSync, available: liveSyncAvailable() } });
   });
 
   router.get("/graph-access/:id/me", requireUser, async (req, res) => {
     const graphId = graphIdOf(req.params.id);
     if (!graphId) return missingGraph(res);
-    res.json({ role: await auth.graphRole(graphId, req.pilotUser.id) });
+    const access = await auth.graphAccess(graphId, req.pilotUser.id);
+    res.json({ role: access?.role ?? null, liveSync: Boolean(access?.liveSync && liveSyncAvailable()) });
+  });
+
+  router.post("/graph-access/:id/live-sync", requireUser, async (req, res) => {
+    const graphId = graphIdOf(req.params.id);
+    if (!graphId) return missingGraph(res);
+    const { enabled } = req.body ?? {};
+    if (typeof enabled !== "boolean") return res.status(400).json({ error: "Укажите состояние синхронизации." });
+    if (!liveSyncAvailable()) return res.status(503).json({ error: "Синхронизация в реальном времени отключена на сервере." });
+    if (!await auth.setGraphLiveSync(graphId, req.pilotUser.id, enabled)) return missingGraph(res);
+    res.json({ enabled, available: true });
   });
 
   router.post("/graph-access/:id/revoke-all", requireUser, async (req, res) => {
@@ -191,12 +202,14 @@ function createPilotAuth({ config, pool }) {
   async function guardGraph(req, res, next) {
     if (req.method === "POST" && req.params.id === "save" && req.path === "/") return next();
     const graphId = safeId(req.params.id);
-    const role = graphId && await auth.graphRole(graphId, req.pilotUser.id);
-    if (!role) return missingGraph(res);
+    const access = graphId && await auth.graphAccess(graphId, req.pilotUser.id);
+    if (!access) return missingGraph(res);
+    const { role } = access;
     if ((role === "viewer" && write(req)) || (role !== "owner" && req.method === "DELETE" && req.path === "/")) {
       return res.status(403).json({ error: "Недостаточно прав для этой правки." });
     }
     req.pilotRole = role;
+    req.liveSync = access.liveSync && liveSyncAvailable();
     next();
   }
 

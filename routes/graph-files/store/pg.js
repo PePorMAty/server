@@ -93,7 +93,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
   async function saveGraph(id, update, { expectedVersion, bump = true, actor = null, addedNode } = {}) {
     return tx(async (c) => {
       const { rows } = await c.query(
-        "SELECT content, version FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT content, version, live_sync FROM app.graphs WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL FOR UPDATE",
         [id, workspaceId],
       );
       if (!rows.length) return null;
@@ -108,6 +108,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         if (!rowCount) return { error: "forbidden" };
       }
       if (addedNode) {
+        if (!rows[0].live_sync) return { error: "live_disabled" };
         const { rows: [previous] } = await c.query(
           `SELECT version, actor_id = $3 AND node = $4::jsonb AS same FROM app.graph_operations
            WHERE graph_id = $1 AND operation_id = $2`, [id, addedNode.id, actor, json(addedNode)],
