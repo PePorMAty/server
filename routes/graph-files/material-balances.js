@@ -54,6 +54,7 @@ router.put("/:id/material-balances/:nodeId", async (req, res) => {
     }
 
     await requestStore(req).putBalance(fileName, nodeId, calcs);
+    if (req.liveSync) req.app.locals.refreshGraphLive?.(fileName);
 
     res.json({ success: true });
   } catch (e) {

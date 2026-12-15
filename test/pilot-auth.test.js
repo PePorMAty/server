@@ -86,11 +86,13 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const app = express();
   const pilot = createPilotAuth({ config: { origin, secret }, pool });
   const live = createGraphLive({ config: { origin, secret }, pool });
+  app.locals.refreshGraphLive = live.refreshRoom;
   app.use(express.json());
   app.use("/api/auth", pilot.router);
   app.use("/api/graph-files", pilot.guardLibrary);
   app.use("/api/graph-files/:id", pilot.guardGraph);
-  app.use("/api/graph-files", live.router, require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"));
+  app.use("/api/graph-files", live.router, require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"),
+    require("../routes/graph-files/material-balances"));
   const server = app.listen(0, "127.0.0.1");
   live.attach(server);
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -274,10 +276,10 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(firstEdited.data.description, "Новое описание");
   assert.equal((await add(editor, { id: randomUUID(), kind: "edit_card", nodeId: newProduct.id, fields: { label: "Удалённый" } })).status, 409);
 
-  const watchingBuild = connect(viewer, edited.meta.version, "3");
+  const watchingBuild = connect(viewer, edited.meta.version, "4");
   const oldClient = connect(viewer, edited.meta.version, "2");
   await Promise.all([waitForMessages(watchingBuild, done), waitForMessages(oldClient, done)]);
-  const buildTask = { taskId: randomUUID(), nodeId: first.id, kind: "step", stage: "sources" };
+  const buildTask = { taskId: randomUUID(), nodeId: first.id, kind: "step", stage: "sources", direction: "up", relatedNodeIds: [second.id] };
   const activity = (cookie, body) => send(graph + "/live-build-activity", { method: "POST", cookie, body });
   assert.equal((await activity(viewer, buildTask)).status, 403);
   const sawTask = waitForMessages(watchingBuild, (messages) => messages.some((message) => message.tasks?.length));
@@ -307,6 +309,37 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(await (await add(editor, generated)).json(), committed);
   assert.equal((await activity(editor, { ...buildTask, stage: "done" })).status, 204);
   assert.equal((await activity(editor, { ...buildTask, stage: "clear" })).status, 204);
+
+  const previousClient = connect(viewer, committed.version, "3");
+  await waitForMessages(previousClient, done);
+  const oldCardFallback = waitForMessages(previousClient, (messages) => messages.some(({ type }) => type === "snapshot"));
+  const fillCard = {
+    id: randomUUID(), kind: "fill_card", nodeId: modelNode.id, expectedLabel: modelNode.data.label,
+    card: { technology_name: "Технология из карточки", equipment: "Оборудование" }, cardKind: "transformation", label: "Технология из карточки",
+  };
+  assert.equal((await add(viewer, fillCard)).status, 403);
+  assert.equal((await add(editor, { ...fillCard, expectedLabel: "Старое название" })).status, 409);
+  assert.equal((await add(editor, { ...fillCard, card: { equipment: {} } })).status, 400);
+  const sawCard = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
+  const savedCard = await (await add(editor, fillCard)).json();
+  assert.deepEqual(collectNodes(await sawCard), [savedCard]);
+  assert.deepEqual(await oldCardFallback, [{ type: "snapshot" }]);
+  assert.deepEqual(savedCard.change.fields.productCard, fillCard.card);
+  assert.equal(savedCard.change.fields.productCardStatus, "succeeded");
+  assert.equal(savedCard.change.fields.label, fillCard.label);
+
+  const balancePath = graph + "/material-balances";
+  const writeBalance = (cookie, calcs) => send(balancePath + "/" + modelNode.id, { method: "PUT", cookie, body: { calcs } });
+  const balance = [{ record: { id: "balance-fixture" }, nodeIds: {} }];
+  assert.equal((await writeBalance(viewer, balance)).status, 403);
+  const sawBalance = waitForMessages(watchingBuild, (messages) => messages.some(({ type }) => type === "balances-changed"));
+  assert.equal((await writeBalance(editor, balance)).status, 200);
+  assert.deepEqual(await sawBalance, [{ type: "balances-changed" }]);
+  assert.deepEqual((await (await send(balancePath, { cookie: viewer })).json()).data, { [modelNode.id]: balance });
+  const sawBalanceRemoved = waitForMessages(watchingBuild, (messages) => messages.some(({ type }) => type === "balances-changed"));
+  assert.equal((await writeBalance(editor, [])).status, 200);
+  await sawBalanceRemoved;
+  assert.deepEqual((await (await send(balancePath, { cookie: viewer })).json()).data, { [modelNode.id]: [] });
 
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
@@ -362,9 +395,10 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(remaining.pilotRole, "owner");
   assert.equal(remaining.shared, false);
   const stillSaved = await (await send(graph, { cookie: ownerCookies })).json();
-  assert.equal(stillSaved.meta.version, committed.version);
+  assert.equal(stillSaved.meta.version, savedCard.version);
   assert.equal(stillSaved.graph.nodes.length, 3);
   assert.equal(stillSaved.graph.edges.length, 2);
+  assert.deepEqual(stillSaved.graph.nodes.find(({ id }) => id === modelNode.id).data.productCard, fillCard.card);
 
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
   assert.equal(rotated.status, 200);

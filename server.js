@@ -166,6 +166,7 @@ app.use("/api/graphs", chainRoutes);
 app.use("/api/graph-files", liveGraphs.router, graphFileRoutes);
 app.use("/api/graph-files", graphBookmarks);
 app.use("/api/graph-files", graphHistory);
+app.locals.refreshGraphLive = liveGraphs.refreshRoom;
 app.use("/api/graph-files", graphBalances);
 app.use("/api/graph-files", graphProductIds);
 app.use("/api/graphs", fillCardRouter);

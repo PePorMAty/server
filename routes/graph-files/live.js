@@ -10,7 +10,7 @@ const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
 const operationOf = ({ version, node, change }) => ({ version, ...(node ? { node } : { change }) });
 
-async function readPage(pool, id, after, claims, showActivity) {
+async function readPage(pool, id, after, claims, protocol) {
   const { rows: [row] } = await pool.query(
     `SELECT g.version, g.live_sync,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
@@ -18,18 +18,21 @@ async function readPage(pool, id, after, claims, showActivity) {
           WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
         ) p) AS operations,
        CASE WHEN $7 THEN (SELECT jsonb_agg(q ORDER BY q."taskId") FROM (
-         SELECT t.task_id AS "taskId", t.node_id AS "nodeId", author.name AS "actorName", t.kind, t.stage
+         SELECT t.task_id AS "taskId", t.node_id AS "nodeId", author.name AS "actorName", t.kind, t.stage,
+                t.direction, t.related_node_ids AS "relatedNodeIds"
          FROM app.graph_build_activity t
          JOIN app.users author ON author.id = t.actor_id AND author.disabled_at IS NULL
          JOIN app.graph_access member ON member.graph_id = t.graph_id AND member.user_id = t.actor_id
          WHERE t.graph_id = g.id AND t.expires_at > now() AND member.role IN ('owner', 'editor')
          ORDER BY t.expires_at DESC LIMIT 20
-       ) q) END AS activity
+       ) q) END AS activity,
+       CASE WHEN $8 THEN (SELECT md5(string_agg(jsonb_build_array(b.node_id, b.updated_at)::text, ',' ORDER BY b.node_id))
+         FROM app.graph_balances b WHERE b.graph_id = g.id) END AS balances_version
      FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $3
      JOIN app.users u ON u.id = a.user_id AND u.disabled_at IS NULL
      JOIN app.auth_sessions s ON s.user_id = u.id AND s.id = $4 AND s.revoked_at IS NULL AND s.expires_at > now()
      WHERE g.id = $1 AND g.workspace_id = $5 AND g.deleted_at IS NULL`,
-    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE, showActivity],
+    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE, protocol >= 3, protocol >= 4],
   );
   return row;
 }
@@ -87,7 +90,8 @@ function createGraphLive({ config, pool }) {
       }
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
       const protocol = Number(url.searchParams.get("protocol"));
-      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, protocol === 3 ? 3 : protocol === 2 ? 2 : 1));
+      const version = [2, 3, 4].includes(protocol) ? protocol : 1;
+      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, version));
     });
   }
 
@@ -98,6 +102,7 @@ function createGraphLive({ config, pool }) {
     let ready = false;
     let alive = true;
     let lastActivity;
+    let balancesVersion;
     const room = rooms.get(id) ?? new Set();
     rooms.set(id, room);
 
@@ -107,14 +112,15 @@ function createGraphLive({ config, pool }) {
       busy = true;
       try {
         if (claims.exp * 1000 <= Date.now()) { ws.close(4401); return; }
-        const page = await readPage(pool, id, cursor, claims, protocol === 3);
+        const page = await readPage(pool, id, cursor, claims, protocol);
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!page) { ws.close(4403); return; }
         if (!page.live_sync) { ws.close(4404); return; }
         const operations = page.operations ?? [];
         const version = Number(page.version);
         const gap = cursor > version || (cursor < version && (!operations.length || operations.some((op, i) => Number(op.version) !== cursor + i + 1)));
-        const unsupported = operations.some(({ change }) => change && (protocol === 1 || (protocol < 3 && change.kind === "apply_generation")));
+        const unsupported = operations.some(({ change }) => change && (protocol === 1 ||
+          (protocol < 3 && change.kind === "apply_generation") || (protocol < 4 && change.kind === "fill_card")));
         if (gap || unsupported) {
           ws.send(JSON.stringify({ type: "snapshot" }));
           ws.close(4009);
@@ -126,10 +132,14 @@ function createGraphLive({ config, pool }) {
           cursor = Number(operations.at(-1).version);
           queued ||= cursor < version;
         }
-        if (protocol === 3) {
+        if (protocol >= 3) {
           const activity = JSON.stringify({ type: "build-activity", tasks: page.activity ?? [] });
           if (activity !== lastActivity) ws.send(activity);
           lastActivity = activity;
+        }
+        if (protocol >= 4 && page.balances_version !== balancesVersion) {
+          balancesVersion = page.balances_version;
+          ws.send(JSON.stringify({ type: "balances-changed" }));
         }
         if (!ready) {
           ready = true;
@@ -163,7 +173,7 @@ function createGraphLive({ config, pool }) {
     void refresh();
   }
 
-  return { router, attach };
+  return { router, attach, refreshRoom };
 }
 
 module.exports = { createGraphLive };
