@@ -1,3 +1,5 @@
+const { readGeneratedPatch, applyGeneratedPatch } = require("./generatedPatch");
+
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const CARD_FIELDS = ["label", "description", "aggregatedDescription"];
 const MAX_NODES = 2000;
@@ -24,6 +26,8 @@ function readChange(raw) {
   if (typeof id !== "string" || !UUID.test(id)) return null;
   const header = { id: id.toLowerCase(), kind };
   switch (kind) {
+    case "apply_generation":
+      return readGeneratedPatch(raw, header);
     case "remove_nodes": {
       const { ids } = raw;
       if (!Array.isArray(ids) || !ids.length || ids.length > MAX_NODES || !ids.every(validId)) return null;
@@ -136,6 +140,8 @@ function connect(graph, change) {
 function applyChange(graph, change) {
   const { nodes, edges } = graph;
   switch (change.kind) {
+    case "apply_generation":
+      return applyGeneratedPatch(graph, change);
     case "remove_nodes": {
       const ids = new Set(change.ids);
       return {

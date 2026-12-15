@@ -119,6 +119,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         if (previous) return previous.same
           ? { version: Number(previous.version), node: previous.node, change: previous.change }
           : { error: "duplicate" };
+        if (live.request?.kind === "apply_generation" && live.request.baseVersion !== version) return { error: "stale_generation" };
         if (live.node && current.graph.nodes.some((node) => node.id === live.node.id)) return { error: "duplicate" };
       }
       if (expectedVersion != null && Number(expectedVersion) !== version) {
@@ -134,7 +135,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         const { graph } = result;
         change = result.change ?? null;
         const state = { ...current.state };
-        if (!change || change.kind === "remove_nodes" || change.kind === "connect" || change.kind === "remove_edge") {
+        if (!change || change.kind === "remove_nodes" || change.kind === "connect" || change.kind === "remove_edge" || change.kind === "apply_generation") {
           const outgoing = new Set(graph.edges.map((edge) => edge.source));
           state.leaf_nodes = graph.nodes.filter((node) => !outgoing.has(node.id)).map((node) => node.id);
         }

@@ -4,23 +4,32 @@ const { accessClaims } = require("../auth/security");
 const { PILOT_WORKSPACE, liveSyncAvailable } = require("../../db/graphScopes");
 const { safeId } = require("./utils");
 const { readNewNode, readChange } = require("./liveChanges");
+const { readActivity, writeActivity } = require("./buildActivity");
 
 const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
 const operationOf = ({ version, node, change }) => ({ version, ...(node ? { node } : { change }) });
 
-async function readPage(pool, id, after, claims) {
+async function readPage(pool, id, after, claims, showActivity) {
   const { rows: [row] } = await pool.query(
     `SELECT g.version, g.live_sync,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
           SELECT version, node, change FROM app.graph_operations
           WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
-        ) p) AS operations
+        ) p) AS operations,
+       CASE WHEN $7 THEN (SELECT jsonb_agg(q ORDER BY q."taskId") FROM (
+         SELECT t.task_id AS "taskId", t.node_id AS "nodeId", author.name AS "actorName", t.kind, t.stage
+         FROM app.graph_build_activity t
+         JOIN app.users author ON author.id = t.actor_id AND author.disabled_at IS NULL
+         JOIN app.graph_access member ON member.graph_id = t.graph_id AND member.user_id = t.actor_id
+         WHERE t.graph_id = g.id AND t.expires_at > now() AND member.role IN ('owner', 'editor')
+         ORDER BY t.expires_at DESC LIMIT 20
+       ) q) END AS activity
      FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $3
      JOIN app.users u ON u.id = a.user_id AND u.disabled_at IS NULL
      JOIN app.auth_sessions s ON s.user_id = u.id AND s.id = $4 AND s.revoked_at IS NULL AND s.expires_at > now()
      WHERE g.id = $1 AND g.workspace_id = $5 AND g.deleted_at IS NULL`,
-    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE],
+    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE, showActivity],
   );
   return row;
 }
@@ -28,6 +37,9 @@ async function readPage(pool, id, after, claims) {
 function createGraphLive({ config, pool }) {
   const router = express.Router();
   const rooms = new Map();
+  const refreshRoom = (id) => {
+    for (const refresh of rooms.get(id) ?? []) void refresh();
+  };
 
   // Здесь уже сработали guardLibrary и guardGraph, как при обычном сохранении.
   router.post("/:id/live-operations", async (req, res) => {
@@ -41,9 +53,20 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
+    if (saved.error === "stale_generation") return res.status(409).json({ error: "Граф изменился после запуска. Перестройте шаг или преобразование для текущей версии." });
     if (saved.error === "stale_change") return res.status(409).json({ error: "Правка больше неприменима. Проверьте текущее состояние графа." });
-    for (const refresh of rooms.get(id) ?? []) void refresh();
+    refreshRoom(id);
     res.json(operationOf(saved));
+  });
+
+  router.post("/:id/live-build-activity", async (req, res) => {
+    const { id } = req.params;
+    if (!req.liveSync) return res.sendStatus(404);
+    const activity = readActivity(req.body);
+    if (!activity) return res.sendStatus(400);
+    if (!await writeActivity(pool, id, req.actor, activity)) return res.sendStatus(403);
+    refreshRoom(id);
+    res.status(204).end();
   });
 
   function attach(server) {
@@ -63,17 +86,18 @@ function createGraphLive({ config, pool }) {
         return reject("404 Not Found");
       }
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
-      const supportsChanges = url.searchParams.get("protocol") === "2";
-      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, supportsChanges));
+      const protocol = Number(url.searchParams.get("protocol"));
+      sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, protocol === 3 ? 3 : protocol === 2 ? 2 : 1));
     });
   }
 
-  function subscribe(ws, id, start, claims, supportsChanges) {
+  function subscribe(ws, id, start, claims, protocol) {
     let cursor = start;
     let busy = false;
     let queued = false;
     let ready = false;
     let alive = true;
+    let lastActivity;
     const room = rooms.get(id) ?? new Set();
     rooms.set(id, room);
 
@@ -83,14 +107,15 @@ function createGraphLive({ config, pool }) {
       busy = true;
       try {
         if (claims.exp * 1000 <= Date.now()) { ws.close(4401); return; }
-        const page = await readPage(pool, id, cursor, claims);
+        const page = await readPage(pool, id, cursor, claims, protocol === 3);
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!page) { ws.close(4403); return; }
         if (!page.live_sync) { ws.close(4404); return; }
         const operations = page.operations ?? [];
         const version = Number(page.version);
         const gap = cursor > version || (cursor < version && (!operations.length || operations.some((op, i) => Number(op.version) !== cursor + i + 1)));
-        if (gap || (!supportsChanges && operations.some((op) => op.change))) {
+        const unsupported = operations.some(({ change }) => change && (protocol === 1 || (protocol < 3 && change.kind === "apply_generation")));
+        if (gap || unsupported) {
           ws.send(JSON.stringify({ type: "snapshot" }));
           ws.close(4009);
           return;
@@ -100,6 +125,11 @@ function createGraphLive({ config, pool }) {
           ws.send(JSON.stringify({ type: "operations", operations: operations.map(operationOf) }));
           cursor = Number(operations.at(-1).version);
           queued ||= cursor < version;
+        }
+        if (protocol === 3) {
+          const activity = JSON.stringify({ type: "build-activity", tasks: page.activity ?? [] });
+          if (activity !== lastActivity) ws.send(activity);
+          lastActivity = activity;
         }
         if (!ready) {
           ready = true;
