@@ -243,6 +243,34 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const { rows: [notificationCount] } = await pool.query("SELECT count(*)::int AS count FROM app.graph_invite_notifications WHERE user_id = (SELECT id FROM app.users WHERE email = $1)", [otherEmail]);
   assert.equal(notificationCount.count, 100);
 
+  const access = `/auth/graph-access/${id}`;
+  const editorId = members.find((member) => member.role === "editor").id;
+  const manage = (cookie, path, body = {}) => send(path, { method: "POST", cookie, body });
+  assert.equal((await manage(editor, access + "/revoke-all")).status, 404);
+  assert.equal((await manage(ownerCookies, access + "/" + owner.id, { role: null })).status, 404);
+  assert.equal((await manage(ownerCookies, access + "/" + editorId, { role: "viewer" })).status, 204);
+  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: "viewer" });
+  assert.equal((await send(graph, { cookie: editor })).status, 200);
+  assert.equal((await add(editor, newNode("product"))).status, 403);
+  assert.equal((await send(graph, { cookie: editor, method: "PUT", body: { nodes: [], edges: [], version: 4 } })).status, 403);
+  const pendingEditorInvite = await auth.issueInvite({ graphId: id, email: editorEmail, role: "editor", actor: owner.id });
+  assert.equal((await manage(ownerCookies, access + "/" + editorId, { role: null })).status, 204);
+  assert.equal((await send(graph, { cookie: editor })).status, 404);
+  assert.equal((await manage(editor, "/auth/accept-invite", { invite: pendingEditorInvite.invite })).status, 400);
+  assert.equal((await send(graph, { cookie: viewer })).status, 200);
+
+  const pending = retained[0];
+  assert.equal((await manage(ownerCookies, access + "/revoke-all")).status, 204);
+  assert.equal((await manage(otherCookies, `${inboxPath}/${pending.id}/accept`)).status, 404);
+  assert.equal((await send(graph, { cookie: viewer })).status, 404);
+  assert.deepEqual(await (await send(access + "/me", { cookie: editor })).json(), { role: null });
+  const remaining = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data.find((g) => g.id === id);
+  assert.equal(remaining.pilotRole, "owner");
+  assert.equal(remaining.shared, false);
+  const stillSaved = await (await send(graph, { cookie: ownerCookies })).json();
+  assert.equal(stillSaved.meta.version, 4);
+  assert.equal(stillSaved.graph.nodes.length, 2);
+
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
   assert.equal(rotated.status, 200);
   const next = cookies(rotated);

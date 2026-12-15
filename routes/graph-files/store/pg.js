@@ -99,13 +99,15 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
       if (!rows.length) return null;
       const current = rows[0].content;
       const version = Number(rows[0].version);
-      if (addedNode) {
+      if (workspaceId === PILOT_WORKSPACE && actor) {
         const { rowCount } = await c.query(
           `SELECT 1 FROM app.graph_access a JOIN app.users u ON u.id = a.user_id
            WHERE a.graph_id = $1 AND a.user_id = $2 AND a.role IN ('owner', 'editor') AND u.disabled_at IS NULL`,
           [id, actor],
         );
         if (!rowCount) return { error: "forbidden" };
+      }
+      if (addedNode) {
         const { rows: [previous] } = await c.query(
           `SELECT version, actor_id = $3 AND node = $4::jsonb AS same FROM app.graph_operations
            WHERE graph_id = $1 AND operation_id = $2`, [id, addedNode.id, actor, json(addedNode)],
@@ -198,7 +200,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
     async updateGraph(id, update, opts = {}) {
       const saved = await saveGraph(id, update, opts);
       // Имя и описание (bump: false) узлы не меняют — указатель тот же.
-      if (saved && opts.bump !== false) scheduleReindex(id);
+      if (saved && !saved.error && opts.bump !== false) scheduleReindex(id);
       return saved;
     },
 

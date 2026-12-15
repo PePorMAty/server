@@ -33,16 +33,21 @@ async function newSession(client, userId) {
 }
 
 async function inviteOf(db, hash, email, forUpdate = false) {
-  const { rows: [invite] } = await db.query(
-    `SELECT i.token_hash, i.graph_id, i.role FROM app.graph_invites i JOIN app.graphs g ON g.id = i.graph_id
+  const query = `SELECT i.token_hash, i.graph_id, i.role FROM app.graph_invites i JOIN app.graphs g ON g.id = i.graph_id
      JOIN app.graph_access a ON a.graph_id = i.graph_id AND a.user_id = i.invited_by AND a.role = 'owner'
      JOIN app.users owner_user ON owner_user.id = i.invited_by AND owner_user.disabled_at IS NULL
      WHERE i.token_hash = $1 AND i.email = $2 AND i.expires_at > now() AND i.accepted_at IS NULL
-       AND g.workspace_id = $3 AND g.deleted_at IS NULL${forUpdate ? " FOR UPDATE OF i" : ""}`,
-    [hash, email, PILOT_WORKSPACE],
-  );
-  return invite;
+       AND g.workspace_id = $3 AND g.deleted_at IS NULL`;
+  const params = [hash, email, PILOT_WORKSPACE];
+  const { rows: [invite] } = await db.query(query, params);
+  if (!invite || !forUpdate) return invite;
+  // Same lock as graph writes and access changes. Recheck after waiting.
+  await lockGraph(db, invite.graph_id);
+  const { rows: [locked] } = await db.query(query + " FOR UPDATE OF i", params);
+  return locked;
 }
+
+const lockGraph = (db, id) => db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [id]);
 
 async function consumeInvite(db, invite, userId) {
   await db.query(
@@ -118,6 +123,7 @@ function createAuthStore(pool) {
       const token = randomToken();
       const hash = hashToken(token);
       return transaction(pool, async (client) => {
+        await lockGraph(client, graphId);
         // Сначала проверяем право приглашать. Лента привязана к учётной записи,
         // её пополнение и ограничение размера сериализуем по адресату.
         const { rowCount } = await client.query(
@@ -194,6 +200,44 @@ function createAuthStore(pool) {
          ORDER BY m.role = 'owner' DESC, u.name, u.email`, [graphId, ownerId],
       );
       return rows;
+    },
+    async changeGraphAccess({ graphId, ownerId, userId = null, role = null }) {
+      return transaction(pool, async (client) => {
+        await lockGraph(client, graphId);
+        const { rowCount: owned } = await client.query(
+          `SELECT 1 FROM app.graph_access a JOIN app.graphs g ON g.id = a.graph_id
+           WHERE g.id = $1 AND a.user_id = $2 AND a.role = 'owner'
+             AND g.workspace_id = $3 AND g.deleted_at IS NULL`,
+          [graphId, ownerId, PILOT_WORKSPACE],
+        );
+        if (!owned) return false;
+
+        if (userId) {
+          const { rows: [member] } = await client.query(
+            `SELECT u.email FROM app.graph_access a JOIN app.users u ON u.id = a.user_id
+             WHERE a.graph_id = $1 AND a.user_id = $2 AND a.role IN ('editor', 'viewer')`,
+            [graphId, userId],
+          );
+          if (!member) return false;
+          if (role) {
+            await client.query("UPDATE app.graph_access SET role = $3 WHERE graph_id = $1 AND user_id = $2", [graphId, userId, role]);
+          } else {
+            await client.query("DELETE FROM app.graph_access WHERE graph_id = $1 AND user_id = $2", [graphId, userId]);
+          }
+          await client.query(
+            `UPDATE app.graph_invites SET expires_at = now()
+             WHERE graph_id = $1 AND email = $2 AND accepted_at IS NULL AND expires_at > now()`,
+            [graphId, member.email],
+          );
+        } else {
+          await client.query("DELETE FROM app.graph_access WHERE graph_id = $1 AND role IN ('editor', 'viewer')", [graphId]);
+          await client.query(
+            "UPDATE app.graph_invites SET expires_at = now() WHERE graph_id = $1 AND accepted_at IS NULL AND expires_at > now()",
+            [graphId],
+          );
+        }
+        return true;
+      });
     },
   };
 }

@@ -13,6 +13,7 @@ const missingGraph = (res) => res.status(404).json({ error: "Graph not found" })
 const write = (req) => req.method !== "GET" && req.method !== "HEAD";
 const tokenOf = (token) => typeof token === "string" && TOKEN.test(token) ? token : null;
 const graphIdOf = (raw) => typeof raw === "string" && raw.length <= 255 && safeId(raw) === raw && raw.endsWith(".json") ? raw : null;
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 
 function limiter(max, windowMs) {
   const entries = new Map();
@@ -121,6 +122,30 @@ function createPilotAuth({ config, pool }) {
     res.json({ data });
   });
 
+  router.get("/graph-access/:id/me", requireUser, async (req, res) => {
+    const graphId = graphIdOf(req.params.id);
+    if (!graphId) return missingGraph(res);
+    res.json({ role: await auth.graphRole(graphId, req.pilotUser.id) });
+  });
+
+  router.post("/graph-access/:id/revoke-all", requireUser, async (req, res) => {
+    const graphId = graphIdOf(req.params.id);
+    if (!graphId || !await auth.changeGraphAccess({ graphId, ownerId: req.pilotUser.id })) return missingGraph(res);
+    res.status(204).end();
+  });
+
+  router.post("/graph-access/:id/:userId", requireUser, async (req, res) => {
+    const graphId = graphIdOf(req.params.id);
+    const { userId } = req.params;
+    const { role } = req.body ?? {};
+    if (!graphId || !uuid.test(userId)) return missingGraph(res);
+    if (role !== null && role !== "editor" && role !== "viewer") {
+      return res.status(400).json({ error: "Укажите роль участника или отзовите доступ." });
+    }
+    if (!await auth.changeGraphAccess({ graphId, ownerId: req.pilotUser.id, userId, role })) return missingGraph(res);
+    res.status(204).end();
+  });
+
   router.post("/invites", loginAttempts, requireUser, async (req, res) => {
     const { graphId, role } = req.body ?? {};
     const email = emailOf(req.body?.email);
@@ -138,7 +163,7 @@ function createPilotAuth({ config, pool }) {
 
   router.post("/invite-notifications/:id/accept", loginAttempts, requireUser, async (req, res) => {
     const { id } = req.params;
-    if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id) || !await auth.acceptInviteNotification(id, req.pilotUser)) {
+    if (!uuid.test(id) || !await auth.acceptInviteNotification(id, req.pilotUser)) {
       return res.status(404).json({ error: "Приглашение недоступно или уже принято." });
     }
     res.status(204).end();
