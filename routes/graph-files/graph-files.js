@@ -14,7 +14,6 @@ const zlib = require("zlib");
 const { promisify } = require("util");
 
 const { safeId } = require("./utils");
-const { liveGraphEnabled } = require("../../db/graphScopes");
 const { requestStore, metaOf, ConflictError } = require("./store");
 
 const router = express.Router();
@@ -124,7 +123,7 @@ router.get("/:id", async (req, res) => {
     if (!existing) {
       return res.status(404).json({ error: "Graph not found" });
     }
-    res.json(req.pilotRole ? { ...existing.content, pilotRole: req.pilotRole, liveSync: liveGraphEnabled(id) } : existing.content);
+    res.json(req.pilotRole ? { ...existing.content, pilotRole: req.pilotRole, liveSync: req.liveSync } : existing.content);
   } catch (e) {
     console.error("Read graph error:", e);
     res.status(500).json({ error: "Failed to read graph" });

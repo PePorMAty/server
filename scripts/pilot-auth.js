@@ -39,8 +39,8 @@ async function copyGraph(pool, sourceId, ownerEmail, name) {
     const now = new Date().toISOString();
     const content = { ...original.content, meta: { ...original.content.meta, name: title, createdAt: now, updatedAt: now, version: 1 } };
     await client.query(
-      `INSERT INTO app.graphs (id, name, content, node_count, workspace_id, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $6)`, [id, title, content, original.node_count, PILOT_WORKSPACE, owner.id],
+      `INSERT INTO app.graphs (id, name, content, node_count, workspace_id, created_by, updated_by, live_sync)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, true)`, [id, title, content, original.node_count, PILOT_WORKSPACE, owner.id],
     );
     await client.query("INSERT INTO app.graph_access (graph_id, user_id, role) VALUES ($1, $2, 'owner')", [id, owner.id]);
   });

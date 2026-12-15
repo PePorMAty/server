@@ -1,7 +1,8 @@
 const express = require("express");
 const { WebSocket, WebSocketServer } = require("ws");
 const { accessClaims } = require("../auth/security");
-const { PILOT_WORKSPACE, liveGraphEnabled } = require("../../db/graphScopes");
+const { PILOT_WORKSPACE, liveSyncAvailable } = require("../../db/graphScopes");
+const { safeId } = require("./utils");
 
 const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
@@ -23,7 +24,7 @@ function readNewNode(raw) {
 
 async function readPage(pool, id, after, claims) {
   const { rows: [row] } = await pool.query(
-    `SELECT g.version,
+    `SELECT g.version, g.live_sync,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
           SELECT version, node FROM app.graph_operations
           WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
@@ -44,19 +45,20 @@ function createGraphLive({ config, pool }) {
   // Здесь уже сработали guardLibrary и guardGraph, как при обычном сохранении.
   router.post("/:id/live-operations", async (req, res) => {
     const { id } = req.params;
-    if (!liveGraphEnabled(id)) return res.status(404).json({ error: "Совместное редактирование недоступно." });
+    if (!req.liveSync) return res.status(404).json({ error: "Совместное редактирование недоступно." });
     const node = readNewNode(req.body);
     if (!node) return res.status(400).json({ error: "Проверьте параметры нового узла." });
     const saved = await req.graphStore.addLiveNode(id, node, req.actor);
     if (!saved) return res.status(404).json({ error: "Граф недоступен." });
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
+    if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
     for (const refresh of rooms.get(id) ?? []) void refresh();
     res.json({ version: saved.version, node });
   });
 
   function attach(server) {
-    if (!config || process.env.GRAPH_LIVE_SYNC !== "1") return;
+    if (!config || !liveSyncAvailable()) return;
     const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 });
     server.on("upgrade", (req, socket, head) => {
       const reject = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
@@ -68,7 +70,9 @@ function createGraphLive({ config, pool }) {
       if (!claims) return reject("401 Unauthorized");
       const id = url.searchParams.get("id");
       const after = Number(url.searchParams.get("after"));
-      if (!liveGraphEnabled(id) || !Number.isSafeInteger(after) || after < 1) return reject("404 Not Found");
+      if (!id || id.length > 255 || safeId(id) !== id || !id.endsWith(".json") || !Number.isSafeInteger(after) || after < 1) {
+        return reject("404 Not Found");
+      }
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
       sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims));
     });
@@ -92,6 +96,7 @@ function createGraphLive({ config, pool }) {
         const page = await readPage(pool, id, cursor, claims);
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!page) { ws.close(4403); return; }
+        if (!page.live_sync) { ws.close(4404); return; }
         const operations = page.operations ?? [];
         const version = Number(page.version);
         const gap = cursor > version || (cursor < version && (!operations.length || operations.some((op, i) => Number(op.version) !== cursor + i + 1)));

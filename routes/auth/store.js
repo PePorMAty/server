@@ -183,23 +183,36 @@ function createAuthStore(pool) {
         return true;
       });
     },
-    async graphRole(graphId, userId) {
+    async graphAccess(graphId, userId) {
       const { rows } = await pool.query(
-        `SELECT a.role FROM app.graph_access a JOIN app.graphs g ON g.id = a.graph_id
+        `SELECT a.role, g.live_sync AS "liveSync" FROM app.graph_access a JOIN app.graphs g ON g.id = a.graph_id
          WHERE a.graph_id = $1 AND a.user_id = $2 AND g.workspace_id = $3 AND g.deleted_at IS NULL`,
         [graphId, userId, PILOT_WORKSPACE],
       );
-      return rows[0]?.role ?? null;
+      return rows[0] ?? null;
     },
-    async graphMembers(graphId, ownerId) {
-      if (await this.graphRole(graphId, ownerId) !== "owner") return null;
+    async graphSharing(graphId, ownerId) {
+      const access = await this.graphAccess(graphId, ownerId);
+      if (access?.role !== "owner") return null;
       const { rows } = await pool.query(
         `SELECT u.id, u.name, u.email, m.role FROM app.graph_access m JOIN app.users u ON u.id = m.user_id
          WHERE m.graph_id = $1 AND u.disabled_at IS NULL
            AND EXISTS (SELECT 1 FROM app.graph_access a WHERE a.graph_id = m.graph_id AND a.user_id = $2 AND a.role = 'owner')
          ORDER BY m.role = 'owner' DESC, u.name, u.email`, [graphId, ownerId],
       );
-      return rows;
+      return { members: rows, liveSync: access.liveSync };
+    },
+    async setGraphLiveSync(graphId, ownerId, enabled) {
+      return transaction(pool, async (client) => {
+        await lockGraph(client, graphId);
+        const { rowCount } = await client.query(
+          `UPDATE app.graphs g SET live_sync = $3
+           WHERE g.id = $1 AND g.workspace_id = $4 AND g.deleted_at IS NULL
+             AND EXISTS (SELECT 1 FROM app.graph_access a WHERE a.graph_id = g.id AND a.user_id = $2 AND a.role = 'owner')`,
+          [graphId, ownerId, enabled, PILOT_WORKSPACE],
+        );
+        return rowCount > 0;
+      });
     },
     async changeGraphAccess({ graphId, ownerId, userId = null, role = null }) {
       return transaction(pool, async (client) => {
