@@ -193,6 +193,9 @@ router.put("/:id", async (req, res) => {
       },
       { expectedVersion: version, actor: actorOf(req) },
     );
+    if (saved?.error === "forbidden") {
+      return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
+    }
     if (!saved) {
       return res.status(404).json({ error: "Graph not found" });
     }
@@ -253,6 +256,9 @@ router.patch("/:id", async (req, res) => {
           { bump: false, actor: actorOf(req) },
         )
       : null;
+    if (saved?.error === "forbidden") {
+      return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
+    }
     if (!saved) {
       return res.status(404).json({ error: "Graph not found" });
     }
