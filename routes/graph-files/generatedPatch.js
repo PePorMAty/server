@@ -1,0 +1,78 @@
+const JSON_LIMIT = 1024 * 1024;
+const MAX_ITEMS = 300;
+const visualFields = ["presentations", "presentationColor", "labelsByPresentation"];
+const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 512;
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const position = (value) => object(value) && [value.x, value.y].every((n) => Number.isFinite(n) && Math.abs(n) <= 1_000_000);
+const arrayOf = (items, validate) => Array.isArray(items) && items.length <= MAX_ITEMS && items.every(validate);
+const unique = (items) => new Set(items).size === items.length;
+const draftAlt = (id) => /^step::.+::(?:alt|alt-edge)::\d+$/.test(id);
+const displayData = (data) => object(data) && Object.keys(data).every((key) => visualFields.includes(key));
+const validNode = (node) => object(node) && validId(node.id) && ["product", "transformation"].includes(node.type) &&
+  position(node.position) && object(node.data) && typeof node.data.label === "string" && node.data.label.length <= 1000;
+const validEdge = (edge) => object(edge) && [edge.id, edge.source, edge.target].every(validId) && edge.source !== edge.target &&
+  (edge.data === undefined || object(edge.data));
+
+function readGeneratedPatch(raw, header) {
+  const { baseVersion, anchorId, addedNodes, addedEdges, removedNodes, removedEdges, updatedNodes } = raw;
+  if (!Number.isSafeInteger(baseVersion) || baseVersion < 1 || !validId(anchorId) ||
+      !arrayOf(addedNodes, validNode) || !arrayOf(addedEdges, validEdge) ||
+      !arrayOf(removedNodes, validId) || !arrayOf(removedEdges, validId) ||
+      !arrayOf(updatedNodes, (node) => object(node) && validId(node.id) &&
+        (node.position === undefined || position(node.position)) &&
+        (node.data === undefined || displayData(node.data))) ||
+      (!addedNodes.length && !addedEdges.length) || !unique(addedNodes.map(({ id }) => id)) ||
+      !unique(addedEdges.map(({ id }) => id)) || !unique(updatedNodes.map(({ id }) => id)) ||
+      Buffer.byteLength(JSON.stringify(raw)) > JSON_LIMIT) return null;
+
+  return {
+    ...header, baseVersion, anchorId, removedNodes: [...new Set(removedNodes)], removedEdges: [...new Set(removedEdges)],
+    updatedNodes: updatedNodes.map(({ id, position, data }) => ({ id, position, data })),
+    addedNodes: addedNodes.map(({ id, type, position, data }) => ({
+      id, type, position: { x: position.x, y: position.y }, data, sourcePosition: "bottom", targetPosition: "top",
+    })),
+    addedEdges: addedEdges.map(({ id, source, target, type, data, sourceHandle, targetHandle }) => ({
+      id, source, target, type: type === "loop" ? "loop" : "straight", data,
+      sourceHandle: sourceHandle === "top-source" ? sourceHandle : "bottom",
+      targetHandle: targetHandle === "bottom-target" ? targetHandle : "top",
+    })),
+  };
+}
+
+function applyGeneratedPatch(graph, request) {
+  const { nodes, edges } = graph;
+  const { anchorId, addedNodes, addedEdges, updatedNodes, removedNodes, removedEdges } = request;
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const edgeById = new Map(edges.map((edge) => [edge.id, edge]));
+  const removeNode = new Set(removedNodes);
+  const removeEdge = new Set(removedEdges);
+
+  if (nodeById.get(anchorId)?.type !== "product" || removeNode.has(anchorId) ||
+      addedNodes.some(({ id }) => nodeById.has(id)) || addedEdges.some(({ id }) => edgeById.has(id))) return null;
+  for (const id of removeNode) {
+    const node = nodeById.get(id);
+    if (node ? node.type !== "transformation" || (!id.startsWith("tr-stub::") && node.data?.chainVariant !== "alt") : !draftAlt(id)) return null;
+  }
+  if (removedEdges.some((id) => !edgeById.has(id) && !draftAlt(id))) return null;
+  if (updatedNodes.some(({ id, data }) => removeNode.has(id) || (!nodeById.has(id) && (data || !draftAlt(id))))) return null;
+
+  const updates = new Map(updatedNodes.map((update) => [update.id, update]));
+  const remaining = nodes.filter(({ id }) => !removeNode.has(id)).map((node) => {
+    const update = updates.get(node.id);
+    if (!update) return node;
+    return {
+      ...node, ...(update.position && { position: update.position }),
+      ...(update.data && { data: { ...node.data, ...update.data } }),
+    };
+  });
+  const nextNodes = [...remaining, ...addedNodes];
+  const ids = new Set(nextNodes.map(({ id }) => id));
+  if (addedEdges.some(({ source, target }) => !ids.has(source) || !ids.has(target))) return null;
+  const retained = edges.filter(({ id, source, target }) => !removeEdge.has(id) && !removeNode.has(source) && !removeNode.has(target));
+  return {
+    graph: { ...graph, nodes: nextNodes, edges: [...retained, ...addedEdges] },
+    change: { kind: "apply_generation", addedNodes, addedEdges, updatedNodes, removedNodes, removedEdges },
+  };
+}
+
+module.exports = { readGeneratedPatch, applyGeneratedPatch };

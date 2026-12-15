@@ -274,6 +274,40 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(firstEdited.data.description, "Новое описание");
   assert.equal((await add(editor, { id: randomUUID(), kind: "edit_card", nodeId: newProduct.id, fields: { label: "Удалённый" } })).status, 409);
 
+  const watchingBuild = connect(viewer, edited.meta.version, "3");
+  const oldClient = connect(viewer, edited.meta.version, "2");
+  await Promise.all([waitForMessages(watchingBuild, done), waitForMessages(oldClient, done)]);
+  const buildTask = { taskId: randomUUID(), nodeId: first.id, kind: "step", stage: "sources" };
+  const activity = (cookie, body) => send(graph + "/live-build-activity", { method: "POST", cookie, body });
+  assert.equal((await activity(viewer, buildTask)).status, 403);
+  const sawTask = waitForMessages(watchingBuild, (messages) => messages.some((message) => message.tasks?.length));
+  assert.equal((await activity(editor, { ...buildTask, privatePrompt: "draft only" })).status, 204);
+  const [task] = (await sawTask).find((message) => message.tasks?.length).tasks;
+  assert.deepEqual(task, { ...buildTask, actorName: "Participant" });
+  assert.equal((await activity(editor, { ...buildTask, stage: "review" })).status, 204);
+
+  const modelNode = { ...newNode("transformation"), data: { label: "Предложенное преобразование" } };
+  const generated = {
+    id: randomUUID(), kind: "apply_generation", anchorId: first.id, baseVersion: edited.meta.version,
+    addedNodes: [modelNode], addedEdges: [
+      { id: randomUUID(), source: first.id, target: modelNode.id, data: { tFlow: "in" } },
+      { id: randomUUID(), source: modelNode.id, target: second.id, data: { tFlow: "out" } },
+    ], updatedNodes: [], removedNodes: [], removedEdges: [],
+  };
+  assert.equal((await add(viewer, generated)).status, 403);
+  assert.equal((await add(editor, { ...generated, baseVersion: generated.baseVersion - 1 })).status, 409);
+  assert.equal((await add(editor, { ...generated, addedEdges: [{ id: randomUUID(), source: first.id, target: "absent" }] })).status, 409);
+  assert.equal((await (await send(graph, { cookie: editor })).json()).graph.nodes.length, 2);
+  const sawPatch = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
+  const sawFallback = waitForMessages(oldClient, (messages) => messages.some(({ type }) => type === "snapshot"));
+  const committed = await (await add(editor, generated)).json();
+  assert.deepEqual(collectNodes(await sawPatch), [committed]);
+  assert.deepEqual(await sawFallback, [{ type: "snapshot" }]);
+  assert.equal(committed.version, generated.baseVersion + 1);
+  assert.deepEqual(await (await add(editor, generated)).json(), committed);
+  assert.equal((await activity(editor, { ...buildTask, stage: "done" })).status, 204);
+  assert.equal((await activity(editor, { ...buildTask, stage: "clear" })).status, 204);
+
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
   const issued = await send("/auth/invites", { method: "POST", cookie: ownerCookies, body: { graphId: legacyId, email: otherEmail, role: "viewer" } });
@@ -328,8 +362,9 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(remaining.pilotRole, "owner");
   assert.equal(remaining.shared, false);
   const stillSaved = await (await send(graph, { cookie: ownerCookies })).json();
-  assert.equal(stillSaved.meta.version, removed.version);
-  assert.equal(stillSaved.graph.nodes.length, 2);
+  assert.equal(stillSaved.meta.version, committed.version);
+  assert.equal(stillSaved.graph.nodes.length, 3);
+  assert.equal(stillSaved.graph.edges.length, 2);
 
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
   assert.equal(rotated.status, 200);
