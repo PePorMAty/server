@@ -12,7 +12,7 @@ const operationOf = ({ version, node, change }) => ({ version, ...(node ? { node
 
 async function readPage(pool, id, after, claims, protocol) {
   const { rows: [row] } = await pool.query(
-    `SELECT g.version, g.live_sync,
+    `SELECT g.version, g.live_sync, u.name AS participant_name, a.role AS participant_role,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
           SELECT version, node, change FROM app.graph_operations
           WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
@@ -46,11 +46,32 @@ function createGraphLive({ config, pool }) {
   const router = express.Router();
   const rooms = new Map();
   const refreshRoom = (id) => {
-    for (const refresh of rooms.get(id)?.keys() ?? []) void refresh();
+    for (const refresh of rooms.get(id)?.connections.keys() ?? []) void refresh();
   };
-  const connectedUserIds = (id) => new Set(
-    [...(rooms.get(id)?.values() ?? [])].map((currentUser) => currentUser()).filter(Boolean),
-  );
+  const connectedUserIds = (id) => new Set(participantsOf(rooms.get(id)).map(({ userId }) => userId));
+  let participantCheck = 0;
+
+  function participantsOf(room) {
+    const participants = new Map();
+    for (const currentParticipant of room?.connections.values() ?? []) {
+      const current = currentParticipant();
+      if (!current) continue;
+      const previous = participants.get(current.userId);
+      if (!previous || previous.checkedAt < current.checkedAt) participants.set(current.userId, current);
+    }
+    return [...participants.values()].sort((a, b) => a.userId.localeCompare(b.userId))
+      .map(({ userId, name, role }) => ({ userId, name, role }));
+  }
+
+  function updatePresence(room, source) {
+    const next = JSON.stringify({ type: "presence", participants: participantsOf(room) });
+    if (room.presence === next) return;
+    room.presence = next;
+    // Каждое соединение перепроверяет доступ перед получением списка.
+    for (const refresh of room.connections.keys()) {
+      if (refresh !== source) void refresh();
+    }
+  }
 
   // Здесь уже сработали guardLibrary и guardGraph, как при обычном сохранении.
   router.post("/:id/live-operations", async (req, res) => {
@@ -111,7 +132,9 @@ function createGraphLive({ config, pool }) {
     let alive = true;
     let lastActivity;
     let balancesVersion;
-    const room = rooms.get(id) ?? new Map();
+    let lastPresence;
+    let participant;
+    const room = rooms.get(id) ?? { connections: new Map(), presence: null };
     rooms.set(id, room);
 
     async function refresh() {
@@ -149,6 +172,13 @@ function createGraphLive({ config, pool }) {
           balancesVersion = page.balances_version;
           ws.send(JSON.stringify({ type: "balances-changed" }));
         }
+        const identityChanged = participant?.name !== page.participant_name || participant?.role !== page.participant_role;
+        participant = { userId: claims.sub, name: page.participant_name, role: page.participant_role, checkedAt: ++participantCheck };
+        if (identityChanged) updatePresence(room, refresh);
+        if (protocol >= 4 && room.presence !== lastPresence) {
+          ws.send(room.presence);
+          lastPresence = room.presence;
+        }
         if (!ready) {
           ready = true;
           ws.send(JSON.stringify({ type: "ready" }));
@@ -161,7 +191,7 @@ function createGraphLive({ config, pool }) {
       }
     }
 
-    room.set(refresh, () => ready && ws.readyState === WebSocket.OPEN && claims.exp * 1000 > Date.now() ? claims.sub : null);
+    room.connections.set(refresh, () => ws.readyState === WebSocket.OPEN && claims.exp * 1000 > Date.now() ? participant : null);
     // Подхват сохранений через старый API и изменений с другого процесса.
     const poll = setInterval(() => void refresh(), 5_000);
     const heartbeat = setInterval(() => {
@@ -175,8 +205,9 @@ function createGraphLive({ config, pool }) {
     ws.on("close", () => {
       clearInterval(poll);
       clearInterval(heartbeat);
-      room.delete(refresh);
-      if (!room.size) rooms.delete(id);
+      room.connections.delete(refresh);
+      if (!room.connections.size) rooms.delete(id);
+      else if (participant) updatePresence(room, refresh);
     });
     void refresh();
   }
