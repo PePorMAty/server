@@ -149,6 +149,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
           ? { graph: { ...current.graph, nodes: [...current.graph.nodes, live.node] } }
           : applyChange(current.graph, live.request);
         if (!result) return { error: "stale_change" };
+        if (result.error) return result;
         const { graph } = result;
         change = result.change ?? null;
         const state = { ...current.state };
