@@ -214,7 +214,7 @@ function createGraphLive({ config, pool }) {
           ws.send(room.presence);
           lastPresence = room.presence;
         }
-        if (!ready) {
+        if (!ready && cursor === version) {
           ready = true;
           ws.send(JSON.stringify({ type: "ready", ...(protocol >= 5 && { cursors: true }) }));
           if (protocol >= 5) {
