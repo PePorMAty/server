@@ -236,6 +236,26 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(afterDisable.graph.nodes.length, 2);
   assert.equal((await toggleSync(ownerCookies, true)).status, 200);
 
+  const presenceIn = (messages) => messages.filter(({ type }) => type === "presence").at(-1)?.participants;
+  const presenceOwner = connect(ownerCookies, 4, "4");
+  assert.deepEqual(presenceIn(await waitForMessages(presenceOwner, done)).map(({ role }) => role), ["owner"]);
+  const joined = waitForMessages(presenceOwner, (messages) => presenceIn(messages)?.some(({ role }) => role === "editor"));
+  const editorTab = connect(editor, 4, "4");
+  const [ownerPresence, editorPresence] = await Promise.all([joined, waitForMessages(editorTab, done)]);
+  assert.deepEqual(presenceIn(ownerPresence), presenceIn(editorPresence));
+  assert.ok(presenceIn(ownerPresence).every((person) => !Object.hasOwn(person, "email")));
+
+  const editorSecondTab = connect(editor, 4, "4");
+  const duplicate = presenceIn(await waitForMessages(editorSecondTab, done));
+  assert.equal(duplicate.filter(({ role }) => role === "editor").length, 1);
+  const firstClosed = once(editorTab, "close");
+  editorTab.close();
+  await firstClosed;
+  const left = waitForMessages(presenceOwner, (messages) => presenceIn(messages)?.every(({ role }) => role !== "editor"));
+  editorSecondTab.close();
+  assert.deepEqual(presenceIn(await left).map(({ role }) => role), ["owner"]);
+  presenceOwner.close();
+
   const viewerStream = connect(viewer, 4);
   const legacyStream = connect(viewer, 4, "1");
   await Promise.all([waitForMessages(viewerStream, done), waitForMessages(legacyStream, done)]);
