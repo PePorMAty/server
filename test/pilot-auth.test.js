@@ -228,6 +228,10 @@ test("приглашения, JWT, ротация и доступ к пилот�
   }
   assert.equal((await add(ownerCookies, first)).status, 200);
   assert.equal((await add(ownerCookies, { ...first, type: "transformation" })).status, 409);
+  const addedHistory = await send(graph + "/history", { method: "POST", cookie: editor, body: {
+    id: `live-${first.id}`, kind: "edit", title: "Клиентская запись",
+  } });
+  assert.equal(addedHistory.status, 201);
   const history = (await (await send(graph + "/history", { cookie: viewer })).json()).data;
   assert.equal(history.filter(({ id: entryId }) => entryId === `live-${first.id}`).length, 1);
   assert.equal(history.find(({ id: entryId }) => entryId === `live-${second.id}`).author.userId, profile.id);

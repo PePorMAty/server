@@ -64,8 +64,8 @@ function normalizeEntry(raw, graphId) {
   seq += 1;
 
   return {
-    // id клиента сохраняем как есть: по нему он сверяет, что запись уже ушла.
-    id: typeof raw.id === "string" && raw.id ? raw.id : `h-${Date.now().toString(36)}-${seq}`,
+    // Идентификаторы live- выдаёт только транзакция серверной правки.
+    id: typeof raw.id === "string" && raw.id && !raw.id.startsWith("live-") ? raw.id : `h-${Date.now().toString(36)}-${seq}`,
     graphId,
     at: typeof raw.at === "string" && raw.at ? raw.at : new Date().toISOString(),
     kind: raw.kind,
