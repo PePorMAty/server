@@ -100,6 +100,16 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
     if (saved.error === "stale_generation") return res.status(409).json({ error: "Граф изменился после запуска. Перестройте шаг или преобразование для текущей версии." });
+    if (saved.error === "card_conflict") {
+      return res.status(409).json({
+        code: "card_conflict",
+        error: "Поле карточки изменилось, пока вы его редактировали.",
+        currentFields: saved.currentFields,
+      });
+    }
+    if (saved.error === "card_removed") {
+      return res.status(409).json({ code: "card_removed", error: "Узел удалён с графа." });
+    }
     if (saved.error === "stale_change") return res.status(409).json({ error: "Правка больше неприменима. Проверьте текущее состояние графа." });
     refreshRoom(id);
     const history = saved.history && {

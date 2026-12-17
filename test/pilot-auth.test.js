@@ -308,7 +308,28 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(await legacySnapshot, [{ type: "snapshot" }]);
   assert.deepEqual(await (await add(editor, moved.operation)).json(), { version: moved.version, change: moved.change });
   assert.equal((await add(editor, { ...moved.operation, moves: [{ id: first.id, position: { x: 1, y: 2 } }] })).status, 409);
-  await edit({ kind: "edit_card", nodeId: first.id, fields: { label: "Новое имя", description: "Новое описание" } });
+  const cardEdit = { kind: "edit_card", nodeId: first.id };
+  const initialCard = (await (await send(graph, { cookie: editor })).json()).graph.nodes.find(({ id }) => id === first.id).data;
+  await edit({ ...cardEdit, fields: { label: "Новое имя" }, expectedFields: { label: initialCard.label } });
+  // An unrelated field edit can still use the value observed before the rename.
+  const descriptionEdit = await edit({ ...cardEdit, fields: { description: "Первое описание" }, expectedFields: { description: "" } });
+  const staleCard = await add(ownerCookies, {
+    ...cardEdit, id: randomUUID(), fields: { description: "Новое описание", aggregatedDescription: "Черновик" },
+    expectedFields: { description: "", aggregatedDescription: "" },
+  });
+  assert.equal(staleCard.status, 409);
+  assert.deepEqual(await staleCard.json(), {
+    code: "card_conflict",
+    error: "Поле карточки изменилось, пока вы его редактировали.",
+    currentFields: { description: "Первое описание", aggregatedDescription: "" },
+  });
+  const afterConflict = await (await send(graph, { cookie: viewer })).json();
+  assert.equal(afterConflict.meta.version, descriptionEdit.version);
+  assert.equal(afterConflict.graph.nodes.find(({ id }) => id === first.id).data.aggregatedDescription, undefined);
+  assert.equal((await add(editor, {
+    ...cardEdit, id: randomUUID(), fields: { description: "Новое описание" }, expectedFields: { label: "Новое имя" },
+  })).status, 400);
+  await edit({ ...cardEdit, fields: { description: "Новое описание" }, expectedFields: { description: "Первое описание" } });
   const direct = await edit({ kind: "connect", source: first.id, target: second.id });
   const newProduct = newNode("product");
   const stub = await edit({
@@ -327,7 +348,9 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(firstEdited.position, { x: 90, y: 120 });
   assert.equal(firstEdited.data.label, "Новое имя");
   assert.equal(firstEdited.data.description, "Новое описание");
-  assert.equal((await add(editor, { id: randomUUID(), kind: "edit_card", nodeId: newProduct.id, fields: { label: "Удалённый" } })).status, 409);
+  const removedCard = await add(editor, { id: randomUUID(), kind: "edit_card", nodeId: newProduct.id, fields: { label: "Удалённый" } });
+  assert.equal(removedCard.status, 409);
+  assert.equal((await removedCard.json()).code, "card_removed");
 
   const watchingBuild = connect(viewer, edited.meta.version, "4");
   const oldClient = connect(viewer, edited.meta.version, "2");

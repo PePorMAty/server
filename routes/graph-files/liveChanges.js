@@ -44,12 +44,16 @@ function readChange(raw) {
       return { ...header, moves: moves.map(({ id, position }) => ({ id, position: positionOf(position) })), baseVersion };
     }
     case "edit_card": {
-      const { nodeId, fields } = raw;
+      const { nodeId, fields, expectedFields } = raw;
       if (!validId(nodeId) || !fields || typeof fields !== "object" || Array.isArray(fields)) return null;
       const keys = Object.keys(fields);
-      if (!keys.length || !keys.every((key) => CARD_FIELDS.includes(key) &&
-          typeof fields[key] === "string" && fields[key].length <= (key === "label" ? 1000 : 100_000))) return null;
-      return { ...header, nodeId, fields };
+      const validField = (key, value) => CARD_FIELDS.includes(key) && typeof value === "string" &&
+        value.length <= (key === "label" ? 1000 : 100_000);
+      if (!keys.length || !keys.every((key) => validField(key, fields[key]))) return null;
+      if (expectedFields !== undefined && (!expectedFields || typeof expectedFields !== "object" ||
+          Array.isArray(expectedFields) || Object.keys(expectedFields).length !== keys.length ||
+          !keys.every((key) => Object.hasOwn(expectedFields, key) && validField(key, expectedFields[key])))) return null;
+      return { ...header, nodeId, fields, ...(expectedFields !== undefined && { expectedFields }) };
     }
     case "fill_card": {
       const { nodeId, expectedLabel, card, cardKind, label } = raw;
@@ -178,7 +182,14 @@ function applyChange(graph, change) {
       };
     }
     case "edit_card": {
-      if (!nodes.some((node) => node.id === change.nodeId)) return null;
+      const node = nodes.find(({ id }) => id === change.nodeId);
+      if (!node) return { error: "card_removed" };
+      if (change.expectedFields) {
+        const currentFields = Object.fromEntries(Object.keys(change.fields).map((field) => [field, String(node.data?.[field] ?? "")]));
+        if (Object.entries(currentFields).some(([field, value]) => value !== change.expectedFields[field] && value !== change.fields[field])) {
+          return { error: "card_conflict", currentFields };
+        }
+      }
       return {
         graph: { ...graph, nodes: nodes.map((node) => node.id === change.nodeId ? { ...node, data: renamedData(node.data, change.fields) } : node) },
         change: { kind: change.kind, nodeId: change.nodeId, fields: change.fields },
