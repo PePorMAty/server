@@ -93,6 +93,18 @@ async function chat(message, extra = {}) {
   return { done, events };
 }
 
+test("чат получает список участников текущего графа из серверной проверки доступа", async () => {
+  calls = [];
+  replies = [{ content: "Владелец подключён." }];
+  const participants = { presenceAvailable: true, participants: [{ name: "Владелец", role: "owner", connected: true }] };
+  const result = await runChat({ message: "Кто сейчас подключён к графу?", history: [], slice, mode: "info" }, undefined, {
+    readParticipants: async () => participants,
+  });
+  assert.match(calls[0].messages.at(-1).content, /"graphParticipants":\{"presenceAvailable":true/);
+  assert.match(calls[0].messages.at(-1).content, /"connected":true/);
+  assert.equal(result.tools[0].name, "graph_participants");
+});
+
 test("промпт: правила и справочные данные открытого графа", () => {
   const p = chatSystemPrompt(undefined, { mode: "confirm" });
   assert.match(p, /никогда не пиши, что показал/i);

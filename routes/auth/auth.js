@@ -218,7 +218,23 @@ function createPilotAuth({ config, pool }) {
     next();
   }
 
-  return { router, guardLibrary, guardGraph, guardAdmin, listGraphs };
+  async function chatParticipants(req, graphId, connected) {
+    if (!config || !graphIdOf(graphId)) return null;
+    const user = await currentUser(req);
+    if (!user) return null;
+    const rows = await auth.graphParticipants(graphId, user.id);
+    if (!rows.length) return null;
+    const presenceAvailable = rows[0].liveSync && liveSyncAvailable();
+    return {
+      presenceAvailable,
+      participants: rows.map(({ id, name, role }) => ({
+        name, role, isYou: id === user.id,
+        ...(presenceAvailable && { connected: connected.has(id) }),
+      })),
+    };
+  }
+
+  return { router, guardLibrary, guardGraph, guardAdmin, listGraphs, chatParticipants };
 }
 
 module.exports = { createPilotAuth };

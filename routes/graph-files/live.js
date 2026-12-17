@@ -24,6 +24,11 @@ async function readPage(pool, id, after, claims, protocol) {
          JOIN app.users author ON author.id = t.actor_id AND author.disabled_at IS NULL
          JOIN app.graph_access member ON member.graph_id = t.graph_id AND member.user_id = t.actor_id
          WHERE t.graph_id = g.id AND t.expires_at > now() AND member.role IN ('owner', 'editor')
+           AND EXISTS (SELECT FROM jsonb_array_elements(g.content->'graph'->'nodes') n WHERE n->>'id' = t.node_id)
+           AND NOT EXISTS (
+             SELECT FROM unnest(t.related_node_ids) related(id)
+             WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(g.content->'graph'->'nodes') n WHERE n->>'id' = related.id)
+           )
          ORDER BY t.expires_at DESC LIMIT 20
        ) q) END AS activity,
        CASE WHEN $8 THEN (SELECT md5(string_agg(jsonb_build_array(b.node_id, b.updated_at)::text, ',' ORDER BY b.node_id))
@@ -41,8 +46,11 @@ function createGraphLive({ config, pool }) {
   const router = express.Router();
   const rooms = new Map();
   const refreshRoom = (id) => {
-    for (const refresh of rooms.get(id) ?? []) void refresh();
+    for (const refresh of rooms.get(id)?.keys() ?? []) void refresh();
   };
+  const connectedUserIds = (id) => new Set(
+    [...(rooms.get(id)?.values() ?? [])].map((currentUser) => currentUser()).filter(Boolean),
+  );
 
   // Здесь уже сработали guardLibrary и guardGraph, как при обычном сохранении.
   router.post("/:id/live-operations", async (req, res) => {
@@ -103,7 +111,7 @@ function createGraphLive({ config, pool }) {
     let alive = true;
     let lastActivity;
     let balancesVersion;
-    const room = rooms.get(id) ?? new Set();
+    const room = rooms.get(id) ?? new Map();
     rooms.set(id, room);
 
     async function refresh() {
@@ -153,7 +161,7 @@ function createGraphLive({ config, pool }) {
       }
     }
 
-    room.add(refresh);
+    room.set(refresh, () => ready && ws.readyState === WebSocket.OPEN && claims.exp * 1000 > Date.now() ? claims.sub : null);
     // Подхват сохранений через старый API и изменений с другого процесса.
     const poll = setInterval(() => void refresh(), 5_000);
     const heartbeat = setInterval(() => {
@@ -173,7 +181,7 @@ function createGraphLive({ config, pool }) {
     void refresh();
   }
 
-  return { router, attach, refreshRoom };
+  return { router, attach, refreshRoom, connectedUserIds };
 }
 
 module.exports = { createGraphLive };

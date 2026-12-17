@@ -67,7 +67,7 @@ const PROPOSAL_KINDS = Object.values(PROPOSAL_TOOLS);
 const DEFAULT_KINDS = ["step", "show"];
 const INFO_TOOLS = new Set([
   "audit_graph", "chain_balance", "compare_routes", "gisp_check", "find_route",
-  "product_card", "search_sources", "graph_node", "search_web", "related_facts",
+  "product_card", "search_sources", "graph_node", "search_web", "related_facts", "graph_participants",
 ]);
 
 /** Виды карточек из запроса клиента: знакомые серверу, без повторов. */
@@ -83,6 +83,7 @@ const fn = (name, description, properties, required) => ({
 });
 
 const TOOLS = [
+  fn("graph_participants", "Участники открытого сохранённого графа: имена, роли и кто подключён по WebSocket. Для вопросов о доступе и коллегах на этом графе.", {}, []),
   fn(
     "audit_graph",
     "Проверить открытый граф целиком (без модели, бесплатно): продукты без описания и без кодов, преобразования без баланса или с «частичным», шаги без сырья или продуктов, дубли продуктов под разными названиями, концы цепочек, непринятые альтернативы.",
@@ -447,6 +448,13 @@ async function runTool(name, args, ctx) {
   }
   const a = args && typeof args === "object" ? args : {};
   const str = (v, max = 300) => String(v ?? "").trim().slice(0, max);
+  if (name === "graph_participants") {
+    ctx.participants ??= ctx.readParticipants?.() ?? Promise.resolve(null);
+    const result = await ctx.participants;
+    return result
+      ? { result, summary: "проверены участники и роли открытого графа" }
+      : refuse("Список участников недоступен для этой сессии или граф ещё не сохранён.", "сведения об участниках недоступны");
+  }
   if (name === "search_web") {
     if (ctx.webLookupUsed) return refuse("Допустим один поиск в интернете на сообщение.", "лимит поиска в интернете");
     ctx.webLookupUsed = true;

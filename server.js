@@ -183,6 +183,7 @@ app.use("/api/graphs", shareRoutes);
 // Материальный баланс преобразования: расчёт моделью в фоне и база готовых.
 app.use("/api/graphs", materialBalanceRoutes);
 // Чат с ИИ в открытом графе (этап 4 PG-MIGRATION.md).
+app.locals.readChatParticipants = (req, graphId) => pilotAuth.chatParticipants(req, graphId, liveGraphs.connectedUserIds(graphId));
 app.use("/api/graphs", chatRoutes);
 // Слой промышленных данных (ГИСП) — свой префикс: это не про графы.
 app.use("/api", industryRoutes);

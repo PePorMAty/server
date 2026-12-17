@@ -341,6 +341,41 @@ test("приглашения, JWT, ротация и доступ к пилот�
   await sawBalanceRemoved;
   assert.deepEqual((await (await send(balancePath, { cookie: viewer })).json()).data, { [modelNode.id]: [] });
 
+  const readParticipants = (cookie) => pilot.chatParticipants({ headers: { cookie } }, id, live.connectedUserIds(id));
+  assert.equal(await readParticipants(otherCookies), null);
+  const presence = await readParticipants(viewer);
+  assert.equal(presence.presenceAvailable, true);
+  assert.deepEqual(presence.participants.map(({ role }) => role), ["owner", "editor", "viewer"]);
+  assert.deepEqual(presence.participants.find(({ isYou }) => isYou), {
+    name: "Participant", role: "viewer", isYou: true, connected: true,
+  });
+
+  const replace = {
+    id: randomUUID(), kind: "replace_step_alternatives", anchorId: first.id, direction: "up", baseVersion: savedCard.version,
+    alternatives: [{ index: 0, label: "Вариант", description: "Вариант шага", position: { x: 10, y: 20 } }],
+  };
+  assert.equal((await add(viewer, replace)).status, 403);
+  const seeAlternative = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
+  const alternative = await (await add(editor, replace)).json();
+  assert.deepEqual(collectNodes(await seeAlternative), [alternative]);
+  const [alt] = alternative.change.addedNodes;
+  assert.equal(alt.data.stepAltDirection, "up");
+  assert.equal(alternative.change.addedEdges[0].className, "edge--alt");
+
+  const layout = { id: randomUUID(), ...move, baseVersion: alternative.version };
+  assert.equal((await add(editor, { ...layout, baseVersion: layout.baseVersion - 1 })).status, 409);
+  const seeLayout = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
+  const laid = await (await add(editor, layout)).json();
+  assert.deepEqual(collectNodes(await seeLayout), [laid]);
+  const altTask = { ...buildTask, taskId: randomUUID(), stage: "review", relatedNodeIds: [alt.id] };
+  const seeAltTask = waitForMessages(watchingBuild, (messages) => messages.some(({ tasks }) => tasks?.some(({ taskId }) => taskId === altTask.taskId)));
+  assert.equal((await activity(editor, altTask)).status, 204);
+  await seeAltTask;
+  const seeTaskRemoved = waitForMessages(watchingBuild, (messages) => messages.some(({ tasks }) => tasks?.length === 0));
+  const cleared = await (await add(editor, { ...replace, id: randomUUID(), baseVersion: laid.version, alternatives: [] })).json();
+  await seeTaskRemoved;
+  assert.deepEqual(cleared.change.removedNodes, [alt.id]);
+
   const inboxPath = "/auth/invite-notifications";
   const inbox = async (cookie) => (await (await send(inboxPath, { cookie })).json()).data;
   const issued = await send("/auth/invites", { method: "POST", cookie: ownerCookies, body: { graphId: legacyId, email: otherEmail, role: "viewer" } });
@@ -395,7 +430,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(remaining.pilotRole, "owner");
   assert.equal(remaining.shared, false);
   const stillSaved = await (await send(graph, { cookie: ownerCookies })).json();
-  assert.equal(stillSaved.meta.version, savedCard.version);
+  assert.equal(stillSaved.meta.version, cleared.version);
   assert.equal(stillSaved.graph.nodes.length, 3);
   assert.equal(stillSaved.graph.edges.length, 2);
   assert.deepEqual(stillSaved.graph.nodes.find(({ id }) => id === modelNode.id).data.productCard, fillCard.card);

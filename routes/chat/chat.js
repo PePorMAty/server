@@ -189,7 +189,7 @@ async function runChat(
   const usage = { requests: 0, tokens: 0 };
   const mode = readMode(rawMode);
   let usedModel = model || null;
-  const ctx = { conn: bases.conn, slice, kinds, mode, provider, model, signal };
+  const ctx = { conn: bases.conn, readParticipants: bases.readParticipants, slice, kinds, mode, provider, model, signal };
   const toolDefs = toolsFor(kinds, mode);
   const t0 = Date.now();
   const traceId = randomUUID();
@@ -348,6 +348,10 @@ router.post("/gpt/chat", async (req, res) => {
       console.warn("[chat] knowledge base unavailable");
       return {};
     });
+    const graphId = req.body?.graphId;
+    if (typeof graphId === "string" && graphId.length <= 255 && req.app.locals.readChatParticipants) {
+      bases.readParticipants = () => req.app.locals.readChatParticipants(req, graphId);
+    }
     await runChat({ message, history, slice, provider, model, kinds, mode, continuation, originalTask: req.body?.originalTask, signal: controller.signal }, emit, bases);
   } catch (e) {
     if (!controller.signal.aborted) {

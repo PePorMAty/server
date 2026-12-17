@@ -120,6 +120,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
           ? { version: Number(previous.version), node: previous.node, change: previous.change }
           : { error: "duplicate" };
         if (live.request?.kind === "apply_generation" && live.request.baseVersion !== version) return { error: "stale_generation" };
+        if (live.request?.baseVersion !== undefined && live.request.baseVersion !== version) return { error: "stale_change" };
         if (live.node && current.graph.nodes.some((node) => node.id === live.node.id)) return { error: "duplicate" };
       }
       if (expectedVersion != null && Number(expectedVersion) !== version) {

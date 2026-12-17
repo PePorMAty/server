@@ -75,4 +75,47 @@ function applyGeneratedPatch(graph, request) {
   };
 }
 
-module.exports = { readGeneratedPatch, applyGeneratedPatch };
+function readStepAlternatives(raw, header) {
+  const { anchorId, direction, baseVersion, alternatives } = raw;
+  if (!validId(anchorId) || !["up", "down"].includes(direction) ||
+      !Number.isSafeInteger(baseVersion) || baseVersion < 1 ||
+      !arrayOf(alternatives, (entry) => object(entry) && Number.isInteger(entry.index) &&
+        entry.index >= 0 && entry.index < MAX_ITEMS && position(entry.position) &&
+        typeof entry.label === "string" && entry.label.length <= 1000 &&
+        typeof entry.description === "string" && entry.description.length <= 20_000) ||
+      !unique(alternatives.map(({ index }) => index)) || Buffer.byteLength(JSON.stringify(raw)) > JSON_LIMIT) return null;
+  return { ...header, anchorId, direction, baseVersion, alternatives: alternatives.map(
+    ({ index, label, description, position: { x, y } }) => ({ index, label, description, position: { x, y } }),
+  ) };
+}
+
+function applyStepAlternatives(graph, { anchorId, direction, alternatives }) {
+  const { nodes, edges } = graph;
+  if (!nodes.some(({ id, type }) => id === anchorId && type === "product")) return null;
+  const prefix = `step::${anchorId}::${direction}::`;
+  const removedNodes = nodes.filter(({ id, data }) => id.startsWith(prefix + "alt::") &&
+    data?.chainVariant === "alt" && data.chainRootNodeId === anchorId && data.stepAltDirection === direction).map(({ id }) => id);
+  const removed = new Set(removedNodes);
+  const removedEdges = edges.filter(({ source, target }) => removed.has(source) || removed.has(target)).map(({ id }) => id);
+  const removedEdgeIds = new Set(removedEdges);
+  const addedNodes = alternatives.map(({ index, label, description, position }) => ({
+    id: `${prefix}alt::${index}`, type: "transformation", position,
+    data: { label, description, chainVariant: "alt", chainRootNodeId: anchorId, stepAltDirection: direction },
+  }));
+  const down = direction === "down";
+  const addedEdges = alternatives.map(({ index }) => ({
+    id: `${prefix}alt-edge::${index}`, source: anchorId, target: `${prefix}alt::${index}`, type: "straight", className: "edge--alt",
+    sourceHandle: down ? "bottom" : "top-source", targetHandle: down ? "top" : "bottom-target",
+    data: { tFlow: down ? "in" : "out" },
+  }));
+  const occupiedNodes = new Set(nodes.filter(({ id }) => !removed.has(id)).map(({ id }) => id));
+  const occupiedEdges = new Set(edges.filter(({ id }) => !removedEdgeIds.has(id)).map(({ id }) => id));
+  if (addedNodes.some(({ id }) => occupiedNodes.has(id)) || addedEdges.some(({ id }) => occupiedEdges.has(id))) return null;
+  return {
+    graph: { ...graph, nodes: [...nodes.filter(({ id }) => !removed.has(id)), ...addedNodes],
+      edges: [...edges.filter(({ id }) => !removedEdgeIds.has(id)), ...addedEdges] },
+    change: { kind: "apply_generation", addedNodes, addedEdges, removedNodes, removedEdges, updatedNodes: [] },
+  };
+}
+
+module.exports = { readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives };
