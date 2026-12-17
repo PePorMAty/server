@@ -1,4 +1,4 @@
-const { readGeneratedPatch, applyGeneratedPatch } = require("./generatedPatch");
+const { readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives } = require("./generatedPatch");
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const CARD_FIELDS = ["label", "description", "aggregatedDescription"];
@@ -28,17 +28,20 @@ function readChange(raw) {
   switch (kind) {
     case "apply_generation":
       return readGeneratedPatch(raw, header);
+    case "replace_step_alternatives":
+      return readStepAlternatives(raw, header);
     case "remove_nodes": {
       const { ids } = raw;
       if (!Array.isArray(ids) || !ids.length || ids.length > MAX_NODES || !ids.every(validId)) return null;
       return { ...header, ids: [...new Set(ids)] };
     }
     case "move_nodes": {
-      const { moves } = raw;
+      const { moves, baseVersion } = raw;
       if (!Array.isArray(moves) || !moves.length || moves.length > MAX_NODES ||
           !moves.every((move) => validId(move?.id) && validPosition(move.position)) ||
+          (baseVersion !== undefined && (!Number.isSafeInteger(baseVersion) || baseVersion < 1)) ||
           new Set(moves.map((move) => move.id)).size !== moves.length) return null;
-      return { ...header, moves: moves.map(({ id, position }) => ({ id, position: positionOf(position) })) };
+      return { ...header, moves: moves.map(({ id, position }) => ({ id, position: positionOf(position) })), baseVersion };
     }
     case "edit_card": {
       const { nodeId, fields } = raw;
@@ -154,11 +157,16 @@ function applyChange(graph, change) {
   switch (change.kind) {
     case "apply_generation":
       return applyGeneratedPatch(graph, change);
+    case "replace_step_alternatives":
+      return applyStepAlternatives(graph, change);
     case "remove_nodes": {
       const ids = new Set(change.ids);
+      for (const { id, data } of nodes) {
+        if (data?.chainVariant === "alt" && ids.has(data.chainRootNodeId)) ids.add(id);
+      }
       return {
         graph: { ...graph, nodes: nodes.filter((node) => !ids.has(node.id)), edges: edges.filter((edge) => !ids.has(edge.source) && !ids.has(edge.target)) },
-        change: { kind: change.kind, ids: change.ids },
+        change: { kind: change.kind, ids: [...ids] },
       };
     }
     case "move_nodes": {

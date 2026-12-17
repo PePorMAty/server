@@ -31,6 +31,7 @@ function graphSources(node) {
 /** Карточек знаний в справке — не больше: каждая — сотни токенов. */
 const MAX_CARDS = 2;
 const GISP_QUESTION = /гисп|\bgisp\b|реестр\S*\s+российск|производител|(?:где|кто)\s+[^?.!]{0,65}(?:производ|выпуска)|(?:завод|предприяти)\S*\s+[^?.!]{0,32}(?:производ|выпуска)/iu;
+const PARTICIPANTS_QUESTION = /участник|(?:кто|у кого)\s+[^?.!]{0,35}(?:доступ|подключ[её]|редактирует|работает\s+с\s+графом|работает\s+на\s+графе)/iu;
 
 /**
  * @returns {{ facts: object, steps: { name, args, summary }[], sources: { title, url }[] }} facts — для
@@ -44,6 +45,17 @@ async function prefetchContext(slice, message, { runTool, ctx } = {}) {
   const selectedTransformation = slice.selectedId
     ? slice.transformations.find((t) => t.id === slice.selectedId)
     : !slice.selected && slice.transformations.find((t) => t.label === slice.selectedLabel);
+
+  if (runTool && ctx?.readParticipants && PARTICIPANTS_QUESTION.test(message)) {
+    try {
+      const out = await runTool("graph_participants", {}, ctx);
+      facts.graphParticipants = out.result;
+      steps.push({ name: "graph_participants", args: {}, summary: out.summary });
+    } catch {
+      ctx.signal?.throwIfAborted();
+      facts.graphParticipants = { error: "Не удалось получить сведения об участниках." };
+    }
+  }
 
   if (runTool && ctx && GISP_QUESTION.test(message)) {
     const selected = slice.products.find((p) => p.id === slice.selectedId);

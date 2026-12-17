@@ -198,6 +198,18 @@ function createAuthStore(pool) {
       );
       return rows[0] ?? null;
     },
+    async graphParticipants(graphId, userId) {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.name, member.role, g.live_sync AS "liveSync"
+         FROM app.graphs g JOIN app.graph_access requester ON requester.graph_id = g.id AND requester.user_id = $2
+         JOIN app.graph_access member ON member.graph_id = g.id
+         JOIN app.users u ON u.id = member.user_id AND u.disabled_at IS NULL
+         WHERE g.id = $1 AND g.workspace_id = $3 AND g.deleted_at IS NULL
+         ORDER BY CASE member.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.name, u.id`,
+        [graphId, userId, PILOT_WORKSPACE],
+      );
+      return rows;
+    },
     async graphSharing(graphId, ownerId) {
       const access = await this.graphAccess(graphId, ownerId);
       if (access?.role !== "owner") return null;
