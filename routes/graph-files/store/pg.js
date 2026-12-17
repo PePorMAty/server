@@ -21,6 +21,7 @@ const { ConflictError, metaOf, versionOf, nodeCount } = require("./common");
 const { HISTORY_LIMIT } = require("./files");
 const { LIBRARY_WORKSPACE, PILOT_WORKSPACE } = require("../../../db/graphScopes");
 const { applyChange } = require("../liveChanges");
+const { describeLiveHistory } = require("../liveHistory");
 
 const json = (v) => JSON.stringify(v);
 
@@ -84,10 +85,22 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
 
   async function historyList(q, id, limit) {
     const { rows } = await q.query(
-      "SELECT entry FROM app.graph_history WHERE graph_id = $1 ORDER BY seq DESC LIMIT $2",
+      `SELECT h.entry, u.id AS author_id, u.name AS author_name
+       FROM app.graph_history h LEFT JOIN app.users u ON u.id = h.user_id
+       WHERE h.graph_id = $1 ORDER BY h.seq DESC LIMIT $2`,
       [id, limit],
     );
-    return rows.map((r) => r.entry);
+    return rows.map(({ entry, author_id, author_name }) => ({
+      ...entry, ...(author_id && { author: { userId: author_id, name: author_name } }),
+    }));
+  }
+
+  async function trimHistory(q, id) {
+    await q.query(
+      `DELETE FROM app.graph_history WHERE graph_id = $1 AND seq NOT IN (
+         SELECT seq FROM app.graph_history WHERE graph_id = $1 ORDER BY seq DESC LIMIT $2)`,
+      [id, HISTORY_LIMIT],
+    );
   }
 
   /** Сохранение графа — без указателя узлов (его пересчитывает updateGraph). */
@@ -111,13 +124,16 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
       if (live) {
         if (!rows[0].live_sync) return { error: "live_disabled" };
         const { rows: [previous] } = await c.query(
-          `SELECT version, node, change, actor_id = $3
+          `SELECT version, node, change,
+             (SELECT h.entry FROM app.graph_history h WHERE h.graph_id = o.graph_id
+                 AND h.entry->>'id' = 'live-' || o.operation_id::text ORDER BY h.seq DESC LIMIT 1) AS history,
+             actor_id = $3
              AND node IS NOT DISTINCT FROM $4::jsonb AND request IS NOT DISTINCT FROM $5::jsonb AS same
-           FROM app.graph_operations WHERE graph_id = $1 AND operation_id = $2`,
+           FROM app.graph_operations o WHERE graph_id = $1 AND operation_id = $2`,
           [id, live.id, actor, live.node ? json(live.node) : null, live.request ? json(live.request) : null],
         );
         if (previous) return previous.same
-          ? { version: Number(previous.version), node: previous.node, change: previous.change }
+          ? { version: Number(previous.version), node: previous.node, change: previous.change, history: previous.history }
           : { error: "duplicate" };
         if (live.request?.kind === "apply_generation" && live.request.baseVersion !== version) return { error: "stale_generation" };
         if (live.request?.baseVersion !== undefined && live.request.baseVersion !== version) return { error: "stale_change" };
@@ -151,6 +167,19 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
          VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb)`,
         [id, live.id, nextVersion, actor, live.node ? json(live.node) : null, live.request ? json(live.request) : null, change ? json(change) : null],
       );
+      let history = null;
+      if (live) {
+        const description = describeLiveHistory(current.graph, live.node, change);
+        if (description) {
+          const at = new Date();
+          history = { ...description, id: `live-${live.id}`, at: at.toISOString() };
+          await c.query(
+            "INSERT INTO app.graph_history (graph_id, entry, user_id, at) VALUES ($1, $2::jsonb, $3, $4)",
+            [id, json(history), actor, at],
+          );
+          await trimHistory(c, id);
+        }
+      }
       if (bump) {
         // Прежнее сохранение — в ревизии; старше revisionsKeep — долой.
         await c.query(
@@ -169,7 +198,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
                 updated_by = $6, updated_at = now() WHERE id = $1`,
         [id, json(next), String(next.meta.name ?? id), nodeCount(next), nextVersion, actor],
       );
-      return { id, content: next, version: nextVersion, ...(live && { node: live.node, change }) };
+      return { id, content: next, version: nextVersion, ...(live && { node: live.node, change, history }) };
     }, id);
   }
 
@@ -308,11 +337,7 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
             [id, json(e), actor, at],
           );
         }
-        await c.query(
-          `DELETE FROM app.graph_history WHERE graph_id = $1 AND seq NOT IN (
-             SELECT seq FROM app.graph_history WHERE graph_id = $1 ORDER BY seq DESC LIMIT $2)`,
-          [id, HISTORY_LIMIT],
-        );
+        await trimHistory(c, id);
         return historyList(c, id, HISTORY_LIMIT);
       }, id);
     },

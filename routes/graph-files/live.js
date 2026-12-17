@@ -8,14 +8,28 @@ const { readActivity, writeActivity } = require("./buildActivity");
 
 const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
-const operationOf = ({ version, node, change }) => ({ version, ...(node ? { node } : { change }) });
+const CURSOR_INTERVAL_MS = 44;
+const isCoordinate = (value) => Number.isFinite(value) && Math.abs(value) <= 1_000_000;
+const operationOf = ({ version, node, change, history }, includeHistory) => ({
+  version, ...(node ? { node } : { change }), ...(includeHistory && { history }),
+});
 
 async function readPage(pool, id, after, claims, protocol) {
   const { rows: [row] } = await pool.query(
     `SELECT g.version, g.live_sync, u.name AS participant_name, a.role AS participant_role,
        (SELECT jsonb_agg(p ORDER BY p.version) FROM (
-          SELECT version, node, change FROM app.graph_operations
-          WHERE graph_id = g.id AND version > $2 ORDER BY version LIMIT $6
+          SELECT o.version, o.node, o.change,
+            CASE WHEN h.entry IS NOT NULL THEN h.entry || COALESCE(
+              jsonb_build_object('author', jsonb_build_object('userId', author.id, 'name', author.name)),
+              '{}'::jsonb) END AS history
+          FROM app.graph_operations o
+          LEFT JOIN LATERAL (
+            SELECT entry, user_id FROM app.graph_history
+            WHERE $9 AND graph_id = o.graph_id AND entry->>'id' = 'live-' || o.operation_id::text
+            ORDER BY seq DESC LIMIT 1
+          ) h ON true
+          LEFT JOIN app.users author ON author.id = h.user_id
+          WHERE o.graph_id = g.id AND o.version > $2 ORDER BY o.version LIMIT $6
         ) p) AS operations,
        CASE WHEN $7 THEN (SELECT jsonb_agg(q ORDER BY q."taskId") FROM (
          SELECT t.task_id AS "taskId", t.node_id AS "nodeId", author.name AS "actorName", t.kind, t.stage,
@@ -37,7 +51,7 @@ async function readPage(pool, id, after, claims, protocol) {
      JOIN app.users u ON u.id = a.user_id AND u.disabled_at IS NULL
      JOIN app.auth_sessions s ON s.user_id = u.id AND s.id = $4 AND s.revoked_at IS NULL AND s.expires_at > now()
      WHERE g.id = $1 AND g.workspace_id = $5 AND g.deleted_at IS NULL`,
-    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE, protocol >= 3, protocol >= 4],
+    [id, after, claims.sub, claims.sid, PILOT_WORKSPACE, PAGE_SIZE, protocol >= 3, protocol >= 4, protocol >= 5],
   );
   return row;
 }
@@ -88,7 +102,10 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "stale_generation") return res.status(409).json({ error: "Граф изменился после запуска. Перестройте шаг или преобразование для текущей версии." });
     if (saved.error === "stale_change") return res.status(409).json({ error: "Правка больше неприменима. Проверьте текущее состояние графа." });
     refreshRoom(id);
-    res.json(operationOf(saved));
+    const history = saved.history && {
+      ...saved.history, author: { userId: req.pilotUser.id, name: req.pilotUser.name },
+    };
+    res.json(operationOf({ ...saved, history }, req.query.history === "1"));
   });
 
   router.post("/:id/live-build-activity", async (req, res) => {
@@ -119,7 +136,8 @@ function createGraphLive({ config, pool }) {
       }
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
       const protocol = Number(url.searchParams.get("protocol"));
-      const version = [2, 3, 4].includes(protocol) ? protocol : 1;
+      const version = protocol === 4 && url.searchParams.get("cursors") === "1"
+        ? 5 : [2, 3, 4].includes(protocol) ? protocol : 1;
       sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, version));
     });
   }
@@ -129,13 +147,30 @@ function createGraphLive({ config, pool }) {
     let busy = false;
     let queued = false;
     let ready = false;
+    let lastCursorAt = 0;
     let alive = true;
     let lastActivity;
     let balancesVersion;
     let lastPresence;
     let participant;
-    const room = rooms.get(id) ?? { connections: new Map(), presence: null };
+    const room = rooms.get(id) ?? { connections: new Map(), presence: null, cursorReceivers: new Set(), cursors: new Map() };
     rooms.set(id, room);
+
+    function sendCursor(message) {
+      if (ready && claims.exp * 1000 > Date.now() && ws.readyState === WebSocket.OPEN &&
+          ws.bufferedAmount < 64 * 1024) ws.send(message);
+    }
+
+    function broadcastCursor(position) {
+      const message = JSON.stringify({ type: "cursor", userId: claims.sub, position });
+      for (const receive of room.cursorReceivers) if (receive !== sendCursor) receive(message);
+    }
+
+    function clearCursor() {
+      if (room.cursors.get(claims.sub)?.socket !== ws) return;
+      room.cursors.delete(claims.sub);
+      broadcastCursor(null);
+    }
 
     async function refresh() {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -159,7 +194,7 @@ function createGraphLive({ config, pool }) {
         }
         if (ws.bufferedAmount > 256 * 1024) { ws.terminate(); return; }
         if (operations.length) {
-          ws.send(JSON.stringify({ type: "operations", operations: operations.map(operationOf) }));
+          ws.send(JSON.stringify({ type: "operations", operations: operations.map((operation) => operationOf(operation, protocol >= 5)) }));
           cursor = Number(operations.at(-1).version);
           queued ||= cursor < version;
         }
@@ -181,7 +216,13 @@ function createGraphLive({ config, pool }) {
         }
         if (!ready) {
           ready = true;
-          ws.send(JSON.stringify({ type: "ready" }));
+          ws.send(JSON.stringify({ type: "ready", ...(protocol >= 5 && { cursors: true }) }));
+          if (protocol >= 5) {
+            room.cursorReceivers.add(sendCursor);
+            for (const [userId, { position }] of room.cursors) {
+              if (userId !== claims.sub) sendCursor(JSON.stringify({ type: "cursor", userId, position }));
+            }
+          }
         }
       } catch {
         ws.close(1011);
@@ -201,11 +242,29 @@ function createGraphLive({ config, pool }) {
     }, 25_000);
     ws.on("pong", () => { alive = true; });
     ws.on("error", () => ws.terminate());
-    ws.on("message", () => ws.close(1008));
+    ws.on("message", (raw, binary) => {
+      if (protocol < 5 || binary) { ws.close(1008); return; }
+      if (!ready || claims.exp * 1000 <= Date.now()) return;
+      let message;
+      try { message = JSON.parse(raw.toString()); } catch { ws.close(1008); return; }
+      if (message?.type !== "cursor") { ws.close(1008); return; }
+      if (message.position === null) { clearCursor(); return; }
+      const { x, y, nodeId } = message.position ?? {};
+      if (!isCoordinate(x) || !isCoordinate(y) ||
+          (nodeId !== undefined && (typeof nodeId !== "string" || nodeId.length > 255))) return;
+      const now = Date.now();
+      if (now - lastCursorAt < CURSOR_INTERVAL_MS) return;
+      lastCursorAt = now;
+      const position = { x, y, ...(nodeId && { nodeId }) };
+      room.cursors.set(claims.sub, { socket: ws, position });
+      broadcastCursor(position);
+    });
     ws.on("close", () => {
       clearInterval(poll);
       clearInterval(heartbeat);
       room.connections.delete(refresh);
+      room.cursorReceivers.delete(sendCursor);
+      clearCursor();
       if (!room.connections.size) rooms.delete(id);
       else if (participant) updatePresence(room, refresh);
     });

@@ -1,7 +1,10 @@
 const { SESSION_MS, hashToken, randomToken } = require("./security");
 const { PILOT_WORKSPACE } = require("../../db/graphScopes");
 const INVITE_NOTIFICATION_LIMIT = 100;
-const userView = (user) => ({ id: user.id, name: user.name, email: user.email, siteRole: user.site_role });
+const userView = ({ id, name, email, site_role, organization, created_at, last_login_at }) => ({
+  id, name, email, siteRole: site_role, organization, createdAt: created_at, lastLoginAt: last_login_at,
+});
+const profileFields = "id, email, name, site_role, organization, created_at, last_login_at";
 
 async function transaction(pool, run) {
   const client = await pool.connect();
@@ -72,7 +75,7 @@ function createAuthStore(pool) {
     },
     async sessionUser(claims) {
       const { rows: [user] } = await pool.query(
-        `SELECT u.id, u.name, u.email, u.site_role FROM app.auth_sessions s JOIN app.users u ON u.id = s.user_id
+        `SELECT u.id, u.name, u.email, u.site_role, u.organization, u.created_at, u.last_login_at FROM app.auth_sessions s JOIN app.users u ON u.id = s.user_id
          WHERE s.id = $1 AND s.user_id = $2 AND s.expires_at > now() AND s.revoked_at IS NULL AND u.disabled_at IS NULL`,
         [claims.sid, claims.sub],
       );
@@ -81,13 +84,13 @@ function createAuthStore(pool) {
     async activeInvite(token, email) {
       return Boolean(await inviteOf(pool, hashToken(token), email));
     },
-    async register({ token, email, name, passwordHash }) {
+    async register({ token, email, name, organization, passwordHash }) {
       return transaction(pool, async (client) => {
         const invite = await inviteOf(client, hashToken(token), email, true);
         if (!invite) return null;
         const { rows: [user] } = await client.query(
-          `INSERT INTO app.users (email, name, password_hash) VALUES ($1, $2, $3)
-           ON CONFLICT (email) DO NOTHING RETURNING id, email, name, site_role`, [email, name, passwordHash],
+          `INSERT INTO app.users (email, name, organization, password_hash, last_login_at) VALUES ($1, $2, $3, $4, now())
+           ON CONFLICT (email) DO NOTHING RETURNING ${profileFields}`, [email, name, organization, passwordHash],
         );
         if (!user) return null;
         await consumeInvite(client, invite, user.id);
@@ -95,7 +98,20 @@ function createAuthStore(pool) {
       });
     },
     async login(user) {
-      return transaction(pool, async (client) => ({ user: userView(user), session: await newSession(client, user.id) }));
+      return transaction(pool, async (client) => {
+        const { rows: [loggedIn] } = await client.query(
+          `UPDATE app.users SET last_login_at = now() WHERE id = $1 AND disabled_at IS NULL RETURNING ${profileFields}`,
+          [user.id],
+        );
+        return loggedIn ? { user: userView(loggedIn), session: await newSession(client, user.id) } : null;
+      });
+    },
+    async updateProfile(id, name, organization) {
+      const { rows: [user] } = await pool.query(
+        `UPDATE app.users SET name = $2, organization = $3 WHERE id = $1 AND disabled_at IS NULL RETURNING ${profileFields}`,
+        [id, name, organization],
+      );
+      return user ? userView(user) : null;
     },
     async refresh(token) {
       return transaction(pool, async (client) => {
@@ -103,7 +119,7 @@ function createAuthStore(pool) {
         // rotation or logout must be visible before this request can issue anything.
         const key = hashToken(token);
         const { rows: [session] } = await client.query(
-          `SELECT s.id, s.user_id, s.expires_at, s.revoked_at, u.disabled_at, u.email, u.name, u.site_role
+          `SELECT s.id, s.user_id, s.expires_at, s.revoked_at, u.disabled_at, u.email, u.name, u.site_role, u.organization, u.created_at, u.last_login_at
            FROM app.auth_refresh_tokens t JOIN app.auth_sessions s ON s.id = t.session_id
            JOIN app.users u ON u.id = s.user_id
            WHERE t.token_hash = $1 FOR UPDATE OF s`, [key],

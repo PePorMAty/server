@@ -92,7 +92,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   app.use("/api/graph-files", pilot.guardLibrary);
   app.use("/api/graph-files/:id", pilot.guardGraph);
   app.use("/api/graph-files", live.router, require("../routes/graph-files/graph-files"), require("../routes/graph-files/bookmarks"),
-    require("../routes/graph-files/material-balances"));
+    require("../routes/graph-files/material-balances"), require("../routes/graph-files/history"));
   const server = app.listen(0, "127.0.0.1");
   live.attach(server);
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -140,13 +140,25 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const editorInvite = await invite(editorEmail, "editor");
   const pendingList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
   assert.equal(pendingList.find((g) => g.id === id).shared, false);
-  const register = (email, token) => send("/auth/register", { method: "POST", body: { name: "Participant", email, password, invite: token } });
+  const register = (email, token, organization) => send("/auth/register", {
+    method: "POST", body: { name: "Participant", email, password, invite: token, organization },
+  });
   assert.equal((await register(otherEmail, editorInvite)).status, 400);
-  const editorRegistration = await register(editorEmail, editorInvite);
+  assert.equal((await register(editorEmail, editorInvite, "a".repeat(161))).status, 400);
+  const editorRegistration = await register(editorEmail, editorInvite, "  Test   Lab ");
   assert.equal(editorRegistration.status, 200);
-  assert.equal((await editorRegistration.json()).user.siteRole, "user");
+  const profile = (await editorRegistration.json()).user;
+  assert.equal(profile.siteRole, "user");
+  assert.equal(profile.organization, "Test Lab");
+  assert.ok(profile.createdAt && profile.lastLoginAt);
   assert.equal((await register(editorEmail, editorInvite)).status, 400);
   const editor = cookies(editorRegistration);
+  const updateProfile = (body) => send("/auth/profile", { method: "POST", cookie: editor, body });
+  assert.equal((await updateProfile({ name: " ", organization: "" })).status, 400);
+  assert.equal((await updateProfile({ name: " Participant ", organization: "New Lab", siteRole: "admin" })).status, 200);
+  const editedProfile = (await (await send("/auth/me", { cookie: editor })).json()).user;
+  assert.equal(editedProfile.organization, "New Lab");
+  assert.equal(editedProfile.siteRole, "user");
   assert.equal((await (await send(graph, { cookie: editor })).json()).liveSync, true);
   assert.equal((await toggleSync(ownerCookies, false)).status, 200);
   const viewer = cookies(await register(viewerEmail, await invite(viewerEmail, "viewer")));
@@ -170,8 +182,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await send(graph + "/bookmarks/p", { method: "PUT", cookie: editor, body: { label: "Узел" } })).status, 201);
   assert.equal((await send(graph, { method: "PATCH", from: "https://other.example.test", cookie: editor, body: { name: "forbidden" } })).status, 403);
 
-  const connect = (cookie, after, protocol = "2") => {
-    const stream = new WebSocket(`ws://127.0.0.1:${server.address().port}/api/graph-files/live-events?id=${id}&after=${after}&protocol=${protocol}`, { headers: { Origin: origin, Cookie: cookie } });
+  const connect = (cookie, after, protocol = "2", cursors = false) => {
+    const stream = new WebSocket(`ws://127.0.0.1:${server.address().port}/api/graph-files/live-events?id=${id}&after=${after}&protocol=${protocol}${cursors ? "&cursors=1" : ""}`, { headers: { Origin: origin, Cookie: cookie } });
     sockets.push(stream);
     return stream;
   };
@@ -216,6 +228,23 @@ test("приглашения, JWT, ротация и доступ к пилот�
   }
   assert.equal((await add(ownerCookies, first)).status, 200);
   assert.equal((await add(ownerCookies, { ...first, type: "transformation" })).status, 409);
+  const history = (await (await send(graph + "/history", { cookie: viewer })).json()).data;
+  assert.equal(history.filter(({ id: entryId }) => entryId === `live-${first.id}`).length, 1);
+  assert.equal(history.find(({ id: entryId }) => entryId === `live-${second.id}`).author.userId, profile.id);
+
+  const cursorEditor = connect(editor, 4, "4", true);
+  const cursorViewer = connect(viewer, 4, "4", true);
+  const cursorReady = (messages) => messages.some(({ type, cursors }) => type === "ready" && cursors);
+  await Promise.all([waitForMessages(cursorEditor, cursorReady), waitForMessages(cursorViewer, cursorReady)]);
+  const position = { x: 90, y: 120, nodeId: first.id };
+  const cursorMessage = (messages) => messages.find(({ type }) => type === "cursor");
+  const remoteCursor = waitForMessages(cursorViewer, cursorMessage);
+  cursorEditor.send(JSON.stringify({ type: "cursor", userId: "spoofed", position }));
+  assert.deepEqual(cursorMessage(await remoteCursor), { type: "cursor", userId: profile.id, position });
+  const departed = waitForMessages(cursorViewer, cursorMessage);
+  cursorEditor.close();
+  assert.deepEqual(cursorMessage(await departed), { type: "cursor", userId: profile.id, position: null });
+  cursorViewer.close();
   const reopened = await (await send(graph, { cookie: viewer })).json();
   assert.equal(reopened.meta.version, 4);
   assert.equal(reopened.liveSync, true);

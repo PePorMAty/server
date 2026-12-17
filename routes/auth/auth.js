@@ -4,13 +4,18 @@ const { safeId } = require("../graph-files/utils");
 const { createPgStore } = require("../graph-files/store/pg");
 const { createAuthStore } = require("./store");
 const {
-  REFRESH, TOKEN, accessClaims, clearCookies, cookie, emailOf, hashPassword, nameOf,
+  REFRESH, TOKEN, accessClaims, clearCookies, cookie, emailOf, hashPassword,
   randomToken, setCookies, validEmail, validPassword, verifyPassword,
 } = require("./security");
 
 const authFailure = (res) => res.status(401).json({ error: "Войдите в аккаунт.", code: "session_expired" });
 const missingGraph = (res) => res.status(404).json({ error: "Graph not found" });
 const write = (req) => req.method !== "GET" && req.method !== "HEAD";
+const profileText = (value, limit) => {
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return null;
+  const normalized = value.trim().replace(/\s+/g, " ");
+  return normalized.length <= limit ? normalized : null;
+};
 const tokenOf = (token) => typeof token === "string" && TOKEN.test(token) ? token : null;
 const graphIdOf = (raw) => typeof raw === "string" && raw.length <= 255 && safeId(raw) === raw && raw.endsWith(".json") ? raw : null;
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -72,25 +77,37 @@ function createPilotAuth({ config, pool }) {
     if (!user) dummyHash ??= hashPassword(randomToken());
     const matches = await verifyPassword(user?.password_hash ?? await dummyHash, password);
     if (!user || !matches) return res.status(401).json({ error: "Почта или пароль неверны." });
-    sendSession(res, await auth.login(user));
+    const result = await auth.login(user);
+    if (!result) return authFailure(res);
+    sendSession(res, result);
   });
 
   router.post("/register", loginAttempts, async (req, res) => {
     const email = emailOf(req.body?.email);
-    const name = nameOf(req.body?.name);
+    const name = profileText(req.body?.name, 100);
+    const organization = profileText(req.body?.organization ?? "", 160);
     const token = tokenOf(req.body?.invite);
     const password = req.body?.password;
-    if (!validEmail(email) || !name || !validPassword(password) || !token) {
+    if (!validEmail(email) || !name || organization === null || !validPassword(password) || !token) {
       return res.status(400).json({ error: "Нужны имя, почта, приглашение и пароль от 12 до 128 символов." });
     }
     const invalid = () => res.status(400).json({ error: "Регистрация недоступна. Проверьте приглашение и почту. Если аккаунт уже есть, войдите и примите приглашение." });
     if (!await auth.activeInvite(token, email)) return invalid();
-    const result = await auth.register({ token, email, name, passwordHash: await hashPassword(password) });
+    const result = await auth.register({ token, email, name, organization, passwordHash: await hashPassword(password) });
     if (!result) return invalid();
     sendSession(res, result);
   });
 
   router.get("/me", requireUser, (req, res) => res.json({ user: req.pilotUser }));
+
+  router.post("/profile", requireUser, async (req, res) => {
+    const name = profileText(req.body?.name, 100);
+    const organization = profileText(req.body?.organization, 160);
+    if (!name || organization === null) return res.status(400).json({ error: "Укажите имя до 100 символов и организацию до 160 символов." });
+    const user = await auth.updateProfile(req.pilotUser.id, name, organization);
+    if (!user) return authFailure(res);
+    res.json({ user });
+  });
 
   router.post("/refresh", sessionRequests, async (req, res) => {
     const token = tokenOf(cookie(req, REFRESH));
