@@ -488,6 +488,20 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(stillSaved.graph.edges.length, 2);
   assert.deepEqual(stillSaved.graph.nodes.find(({ id }) => id === modelNode.id).data.productCard, fillCard.card);
 
+  // Готовность приходит после всей истории, даже когда понадобились две страницы.
+  await toggleSync(ownerCookies, true);
+  let latest = Number(stillSaved.meta.version);
+  for (let i = 0; i < 51; i += 1) {
+    const result = await add(ownerCookies, newNode("product"));
+    assert.equal(result.status, 200);
+    latest = Number((await result.json()).version);
+  }
+  const backlog = connect(ownerCookies, latest - 51, "4");
+  const backlogMessages = await waitForMessages(backlog, done);
+  assert.equal(collectNodes(backlogMessages).length, 51);
+  assert.equal(collectNodes(backlogMessages).at(-1).version, latest);
+  backlog.close();
+
   const rotated = await send("/auth/refresh", { method: "POST", cookie: editor, body: {} });
   assert.equal(rotated.status, 200);
   const next = cookies(rotated);
