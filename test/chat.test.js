@@ -369,7 +369,7 @@ test("новый продукт и показ альтернатив", async () 
   const add = await runTool("add_product", { name: " Автомобиль ", near: "фенол", why: "просили" }, { slice: sl, kinds: PROPOSAL_KINDS });
   const { id, ...rest } = add.proposal;
   assert.deepEqual(rest, { kind: "add", label: "Автомобиль", nearId: "n1", nearLabel: "Фенол", why: "просили" });
-  assert.match(id, /^chat-[0-9a-f-]{36}$/);
+  assert.match(id, /^[0-9a-f-]{36}$/);
   // «Добавь автомобиль и построй от него шаг» — в том же ответе: новый узел
   // уже в срезе, шаг строится от его id.
   const step = await runTool("propose_step", { product: "Автомобиль", direction: "up" }, { slice: sl, kinds: PROPOSAL_KINDS });

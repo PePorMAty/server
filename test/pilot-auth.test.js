@@ -381,6 +381,12 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await removedCard.json()).code, "card_removed");
 
   // Two builders start on distinct branches of the same version.
+  const chatProduct = { ...newNode("product"), label: "Продукт чата", baseVersion: edited.meta.version };
+  assert.equal((await add(editor, { ...chatProduct, baseVersion: 0 })).status, 400);
+  const addedFromChat = await edit(chatProduct);
+  assert.equal((await add(editor, chatProduct)).status, 200);
+  assert.equal((await add(ownerCookies, { ...chatProduct, id: randomUUID() })).status, 409);
+  await edit({ kind: "remove_nodes", ids: [chatProduct.id], baseVersion: addedFromChat.version });
   const independentProduct = newNode("product");
   const start = await edit({ kind: "connect", source: second.id, target: independentProduct.id, newNode: independentProduct });
   const buildAt = (anchorId) => {

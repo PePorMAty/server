@@ -829,7 +829,7 @@ async function runTool(name, args, ctx) {
     // в том же ответе — шаг от узла, которого на графе ещё нет. Узел сразу
     // встаёт в срез, и propose_step его находит; клиент создаёт узел с
     // этим id.
-    const id = `chat-${crypto.randomUUID()}`;
+    const id = crypto.randomUUID();
     ctx.slice.products.push({ id, label });
     return shown(`предложено добавить продукт «${label}»`, {
       kind: "add",
