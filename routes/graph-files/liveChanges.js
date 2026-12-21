@@ -38,10 +38,14 @@ function readChange(raw) {
     case "move_nodes": {
       const { moves, baseVersion } = raw;
       if (!Array.isArray(moves) || !moves.length || moves.length > MAX_NODES ||
-          !moves.every((move) => validId(move?.id) && validPosition(move.position)) ||
+          !moves.every((move) => validId(move?.id) && validPosition(move.position) &&
+            (move.expectedPosition === undefined || validPosition(move.expectedPosition))) ||
           (baseVersion !== undefined && (!Number.isSafeInteger(baseVersion) || baseVersion < 1)) ||
           new Set(moves.map((move) => move.id)).size !== moves.length) return null;
-      return { ...header, moves: moves.map(({ id, position }) => ({ id, position: positionOf(position) })), baseVersion };
+      return { ...header, moves: moves.map(({ id, position, expectedPosition }) => ({
+        id, position: positionOf(position),
+        ...(expectedPosition && { expectedPosition: positionOf(expectedPosition) }),
+      })), baseVersion };
     }
     case "edit_card": {
       const { nodeId, fields, expectedFields } = raw;
@@ -175,10 +179,18 @@ function applyChange(graph, change) {
     }
     case "move_nodes": {
       const moves = new Map(change.moves.map(({ id, position }) => [id, position]));
-      if (!nodes.some((node) => moves.has(node.id))) return null;
+      // Validate the entire selection under the graph lock before moving any node.
+      const current = new Map(nodes.map(node => [node.id, node]));
+      for (const { id, expectedPosition } of change.moves) {
+        const node = current.get(id);
+        if (!node) return { error: "move_removed" };
+        if (expectedPosition && (node.position?.x !== expectedPosition.x || node.position?.y !== expectedPosition.y)) {
+          return { error: "move_conflict" };
+        }
+      }
       return {
         graph: { ...graph, nodes: nodes.map((node) => moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node) },
-        change: { kind: change.kind, moves: change.moves },
+        change: { kind: change.kind, moves: change.moves.map(({ id, position }) => ({ id, position })) },
       };
     }
     case "edit_card": {

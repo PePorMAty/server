@@ -110,6 +110,15 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "card_removed") {
       return res.status(409).json({ code: "card_removed", error: "Узел удалён с графа." });
     }
+    if (saved.error === "move_removed") {
+      return res.status(409).json({ code: saved.error, error: "Перемещение отменено. Один из выбранных узлов удалён." });
+    }
+    if (saved.error === "move_conflict") {
+      return res.status(409).json({ code: saved.error, error: "Узел уже переместили. Проверьте его новое положение и повторите перемещение." });
+    }
+    if (saved.error === "stale_change" && request?.kind === "move_nodes") {
+      return res.status(409).json({ code: "layout_conflict", error: "Граф изменился во время расчёта. Запустите перераскладку ещё раз." });
+    }
     if (saved.error === "stale_change") return res.status(409).json({ error: "Правка больше неприменима. Проверьте текущее состояние графа." });
     refreshRoom(id);
     const history = saved.history && {
