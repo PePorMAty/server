@@ -28,3 +28,19 @@ test("Новая связь не может занять ID другой свя�
   assert.equal(readChange({ ...request, baseVersion: -1 }), null);
   assert.deepEqual(applyChange(graph, readChange(request)), { error: "duplicate" });
 });
+
+test("Построение учитывает правки карточек, альтернатив, соседей и переподключение", () => {
+  const { unchangedBranch } = require("../routes/graph-files/generatedPatch");
+  const nodes = ["root", "neighbor", "alt", "unrelated"].map(id => ({ id, data: { label: id } }));
+  const edges = [{ id: "original", source: "root", target: "neighbor" }];
+  const graph = { nodes, edges };
+  const request = { anchorId: "root", relatedNodeIds: ["alt"], removedNodes: [], updatedNodes: [],
+    removedEdges: ["original"], addedNodes: [], addedEdges: [] };
+  for (const id of ["root", "neighbor", "alt", "unrelated"]) {
+    const current = { edges, nodes: nodes.map(node => node.id === id ? { ...node, data: { label: "Правка" } } : node) };
+    assert.equal(unchangedBranch(graph, current, request), id === "unrelated");
+  }
+  assert.equal(unchangedBranch(graph, { nodes, edges: [{ ...edges[0], target: "alt" }] }, request), false);
+  assert.equal(unchangedBranch(undefined, graph, request), false);
+  assert.equal(unchangedBranch(graph, { nodes: nodes.slice(1), edges: [] }, request), false);
+});

@@ -289,14 +289,14 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(presenceIn(await left).map(({ role }) => role), ["owner"]);
   presenceOwner.close();
 
-  const viewerStream = connect(viewer, 4);
+  const viewerStream = connect(viewer, 4, "3");
   const legacyStream = connect(viewer, 4, "1");
   await Promise.all([waitForMessages(viewerStream, done), waitForMessages(legacyStream, done)]);
   const legacySnapshot = waitForMessages(legacyStream, (messages) => messages.some(({ type }) => type === "snapshot"));
-  const edit = async (input) => {
+  const edit = async (input, actor = editor) => {
     const operation = { id: randomUUID(), ...input };
     const received = waitForMessages(viewerStream, (messages) => collectNodes(messages).length > 0);
-    const response = await add(editor, operation);
+    const response = await add(actor, operation);
     assert.equal(response.status, 200);
     const committed = await response.json();
     assert.deepEqual(collectNodes(await received), [committed]);
@@ -380,8 +380,26 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(removedCard.status, 409);
   assert.equal((await removedCard.json()).code, "card_removed");
 
-  const watchingBuild = connect(viewer, edited.meta.version, "4");
-  const oldClient = connect(viewer, edited.meta.version, "2");
+  // Two builders start on distinct branches of the same version.
+  const independentProduct = newNode("product");
+  const start = await edit({ kind: "connect", source: second.id, target: independentProduct.id, newNode: independentProduct });
+  const buildAt = (anchorId) => {
+    const node = { ...newNode("transformation"), data: { label: "Ветка" } };
+    return { kind: "apply_generation", anchorId, relatedNodeIds: [], baseVersion: start.version,
+      addedNodes: [node], addedEdges: [{ id: randomUUID(), source: anchorId, target: node.id }],
+      updatedNodes: [], removedNodes: [], removedEdges: [] };
+  };
+  const branch = buildAt(first.id);
+  const parallel = buildAt(independentProduct.id);
+  const branchA = await edit(branch);
+  const branchB = await edit(parallel, ownerCookies);
+  assert.equal(branchB.version, branchA.version + 1);
+  await rejectStructure(buildAt(first.id), "stale_generation");
+  const cleanup = await edit({ kind: "remove_nodes", ids: [independentProduct.id, branch.addedNodes[0].id, parallel.addedNodes[0].id] });
+  await rejectStructure({ ...buildAt(first.id), baseVersion: branchB.version,
+    relatedNodeIds: [branch.addedNodes[0].id] }, "stale_generation");
+  const watchingBuild = connect(viewer, cleanup.version, "4");
+  const oldClient = connect(viewer, cleanup.version, "2");
   await Promise.all([waitForMessages(watchingBuild, done), waitForMessages(oldClient, done)]);
   const buildTask = { taskId: randomUUID(), nodeId: first.id, kind: "step", stage: "sources", direction: "up", relatedNodeIds: [second.id] };
   const activity = (cookie, body) => send(graph + "/live-build-activity", { method: "POST", cookie, body });
@@ -394,7 +412,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
 
   const modelNode = { ...newNode("transformation"), data: { label: "Предложенное преобразование" } };
   const generated = {
-    id: randomUUID(), kind: "apply_generation", anchorId: first.id, baseVersion: edited.meta.version,
+    id: randomUUID(), kind: "apply_generation", anchorId: first.id, baseVersion: cleanup.version,
     addedNodes: [modelNode], addedEdges: [
       { id: randomUUID(), source: first.id, target: modelNode.id, data: { tFlow: "in" } },
       { id: randomUUID(), source: modelNode.id, target: second.id, data: { tFlow: "out" } },

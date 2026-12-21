@@ -1,3 +1,4 @@
+const { isDeepStrictEqual } = require("node:util");
 const JSON_LIMIT = 1024 * 1024;
 const MAX_ITEMS = 300;
 const visualFields = ["presentations", "presentationColor", "labelsByPresentation"];
@@ -15,6 +16,7 @@ const validEdge = (edge) => object(edge) && [edge.id, edge.source, edge.target].
 
 function readGeneratedPatch(raw, header) {
   const { baseVersion, anchorId, addedNodes, addedEdges, removedNodes, removedEdges, updatedNodes } = raw;
+  if (raw.relatedNodeIds !== undefined && !arrayOf(raw.relatedNodeIds, validId)) return null;
   if (!Number.isSafeInteger(baseVersion) || baseVersion < 1 || !validId(anchorId) ||
       !arrayOf(addedNodes, validNode) || !arrayOf(addedEdges, validEdge) ||
       !arrayOf(removedNodes, validId) || !arrayOf(removedEdges, validId) ||
@@ -26,6 +28,7 @@ function readGeneratedPatch(raw, header) {
       Buffer.byteLength(JSON.stringify(raw)) > JSON_LIMIT) return null;
 
   return {
+    ...(raw.relatedNodeIds && { relatedNodeIds: [...new Set(raw.relatedNodeIds)] }),
     ...header, baseVersion, anchorId, removedNodes: [...new Set(removedNodes)], removedEdges: [...new Set(removedEdges)],
     updatedNodes: updatedNodes.map(({ id, position, data }) => ({ id, position, data })),
     addedNodes: addedNodes.map(({ id, type, position, data }) => ({
@@ -39,6 +42,35 @@ function readGeneratedPatch(raw, header) {
   };
 }
 
+// Compare server snapshots under the graph row lock. Include implicit edge
+// removals and both ends of a connection, even if the client omitted them.
+function unchangedBranch(before, current, request) {
+  if (!before || !request.relatedNodeIds) return false;
+  const touched = new Set([request.anchorId, ...request.relatedNodeIds, ...request.removedNodes,
+    ...request.updatedNodes.map(node => node.id)]);
+  const added = new Set(request.addedNodes.map(node => node.id));
+  const removed = new Set(request.removedEdges);
+  for (const { source, target } of request.addedEdges) {
+    if (!added.has(source)) touched.add(source);
+    if (!added.has(target)) touched.add(target);
+  }
+  for (const edge of before.edges) {
+    if (removed.has(edge.id)) {
+      touched.add(edge.source);
+      touched.add(edge.target);
+    }
+  }
+  const oldNodes = new Map(before.nodes.map(node => [node.id, node]));
+  const newNodes = new Map(current.nodes.map(node => [node.id, node]));
+  for (const id of touched) {
+    if (!oldNodes.has(id) || !isDeepStrictEqual(oldNodes.get(id), newNodes.get(id))) return false;
+  }
+  const incident = graph => new Map(graph.edges
+    .filter(edge => touched.has(edge.source) || touched.has(edge.target) || removed.has(edge.id))
+    .map(edge => [edge.id, edge]));
+  return isDeepStrictEqual(incident(before), incident(current));
+}
+
 function applyGeneratedPatch(graph, request) {
   const { nodes, edges } = graph;
   const { anchorId, addedNodes, addedEdges, updatedNodes, removedNodes, removedEdges } = request;
@@ -47,6 +79,7 @@ function applyGeneratedPatch(graph, request) {
   const removeNode = new Set(removedNodes);
   const removeEdge = new Set(removedEdges);
 
+  if (request.relatedNodeIds?.some(id => !nodeById.has(id))) return { error: "stale_generation" };
   if (nodeById.get(anchorId)?.type !== "product" || removeNode.has(anchorId) ||
       addedNodes.some(({ id }) => nodeById.has(id)) || addedEdges.some(({ id }) => edgeById.has(id))) return null;
   for (const id of removeNode) {
@@ -124,4 +157,4 @@ function applyStepAlternatives(graph, { anchorId, direction, alternatives }) {
   };
 }
 
-module.exports = { readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives };
+module.exports = { unchangedBranch, readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives };

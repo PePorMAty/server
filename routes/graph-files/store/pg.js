@@ -20,6 +20,7 @@
 const { ConflictError, metaOf, versionOf, nodeCount } = require("./common");
 const { HISTORY_LIMIT } = require("./files");
 const { LIBRARY_WORKSPACE, PILOT_WORKSPACE } = require("../../../db/graphScopes");
+const { unchangedBranch } = require("../generatedPatch");
 const { applyChange } = require("../liveChanges");
 const { describeLiveHistory } = require("../liveHistory");
 
@@ -135,8 +136,16 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         if (previous) return previous.same
           ? { version: Number(previous.version), node: previous.node, change: previous.change, history: previous.history }
           : { error: "duplicate" };
-        if (live.request?.kind === "apply_generation" && live.request.baseVersion !== version) return { error: "stale_generation" };
-        if (live.request?.baseVersion !== undefined && live.request.baseVersion !== version) return { error: "stale_change" };
+        const request = live.request;
+        if (request?.baseVersion !== undefined && request.baseVersion !== version) {
+          if (request.kind !== "apply_generation") return { error: "stale_change" };
+          if (!request.relatedNodeIds || request.baseVersion > version) return { error: "stale_generation" };
+          const { rows: [revision] } = await c.query(
+            "SELECT content->'graph' AS graph FROM app.graph_revisions WHERE graph_id = $1 AND version = $2",
+            [id, request.baseVersion],
+          );
+          if (!unchangedBranch(revision?.graph, current.graph, request)) return { error: "stale_generation" };
+        }
         if (live.node && current.graph.nodes.some((node) => node.id === live.node.id)) return { error: "duplicate" };
       }
       if (expectedVersion != null && Number(expectedVersion) !== version) {
