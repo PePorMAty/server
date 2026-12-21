@@ -97,6 +97,12 @@ function applyStepAlternatives(graph, { anchorId, direction, alternatives }) {
     data?.chainVariant === "alt" && data.chainRootNodeId === anchorId && data.stepAltDirection === direction).map(({ id }) => id);
   const removed = new Set(removedNodes);
   const removedEdges = edges.filter(({ source, target }) => removed.has(source) || removed.has(target)).map(({ id }) => id);
+  // Replacing an alternative must not discard manually attached branches.
+  if (edges.some(edge => (removed.has(edge.source) || removed.has(edge.target)) &&
+      !(edge.source === anchorId && edge.target.startsWith(prefix + "alt::") &&
+        edge.id === prefix + "alt-edge::" + edge.target.slice((prefix + "alt::").length)))) {
+    return { error: "alternative_linked" };
+  }
   const removedEdgeIds = new Set(removedEdges);
   const addedNodes = alternatives.map(({ index, label, description, position }) => ({
     id: `${prefix}alt::${index}`, type: "transformation", position,

@@ -351,9 +351,23 @@ test("приглашения, JWT, ротация и доступ к пилот�
   });
   assert.equal(stub.change.addedNodes.length, 2);
   assert.equal(stub.change.addedEdges.length, 2);
+  const rejectStructure = async (input, code) => {
+    const response = await add(ownerCookies, { ...input, id: randomUUID() });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, code);
+  };
+  await rejectStructure({ kind: "remove_nodes", ids: [first.id], baseVersion: direct.version }, "structure_conflict");
+  await rejectStructure({ kind: "remove_nodes", ids: [first.id, randomUUID()] }, "node_missing");
+  await rejectStructure({ kind: "connect", source: second.id, target: first.id }, "edge_duplicate");
+  await rejectStructure({ kind: "connect", source: first.id, target: randomUUID() }, "node_missing");
   const linked = await edit({ kind: "connect", source: newProduct.id, target: second.id, replaceEdgeId: direct.change.addedEdges[0].id });
   assert.equal(linked.change.addedEdges[0].source, newProduct.id);
-  await edit({ kind: "remove_edge", edgeId: linked.change.addedEdges[0].id });
+  assert.equal(linked.version, stub.version + 1);
+  const unlink = { kind: "remove_edge", edgeId: linked.change.addedEdges[0].id };
+  await rejectStructure({ ...unlink, baseVersion: stub.version }, "structure_conflict");
+  await rejectStructure({ ...direct.operation, replaceEdgeId: unlink.edgeId, baseVersion: stub.version }, "structure_conflict");
+  await edit({ ...unlink, baseVersion: linked.version });
+  await rejectStructure(unlink, "edge_missing");
   const removed = await edit({ kind: "remove_nodes", ids: stub.change.addedNodes.map((node) => node.id) });
   const edited = await (await send(graph, { cookie: viewer })).json();
   assert.equal(edited.meta.version, removed.version);
@@ -452,6 +466,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(alt.data.stepAltDirection, "up");
   assert.equal(alternative.change.addedEdges[0].className, "edge--alt");
 
+  await rejectStructure(replace, "structure_conflict");
   const layout = { id: randomUUID(), ...move, baseVersion: alternative.version };
   assert.equal((await add(editor, { ...layout, baseVersion: layout.baseVersion - 1 })).status, 409);
   const seeLayout = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
