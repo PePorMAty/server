@@ -99,7 +99,7 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
-    if (saved.error === "stale_generation") return res.status(409).json({ error: "Граф изменился после запуска. Перестройте шаг или преобразование для текущей версии." });
+    if (saved.error === "stale_generation") return res.status(409).json({ code: "stale_generation", error: "Ветка изменилась или исходная версия недоступна. Повторите построение для текущего графа." });
     if (saved.error === "card_conflict") {
       return res.status(409).json({
         code: "card_conflict",
