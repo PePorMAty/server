@@ -110,6 +110,18 @@ function createGraphLive({ config, pool }) {
     if (saved.error === "card_removed") {
       return res.status(409).json({ code: "card_removed", error: "Узел удалён с графа." });
     }
+    const structureErrors = {
+      edge_missing: "Связь уже удалена.",
+      edge_duplicate: "Эти узлы уже соединены.",
+      node_missing: "Один из узлов уже удалён. Правка отменена.",
+      alternative_linked: "У альтернативы есть дополнительные связи. Проверьте их перед заменой вариантов.",
+    };
+    if (Object.hasOwn(structureErrors, saved.error)) {
+      return res.status(409).json({ code: saved.error, error: structureErrors[saved.error] });
+    }
+    if (saved.error === "stale_change" && ["remove_nodes", "remove_edge", "connect", "replace_step_alternatives"].includes(request?.kind)) {
+      return res.status(409).json({ code: "structure_conflict", error: "Граф изменился. Проверьте узлы и связи и повторите действие." });
+    }
     if (saved.error === "move_removed") {
       return res.status(409).json({ code: saved.error, error: "Перемещение отменено. Один из выбранных узлов удалён." });
     }

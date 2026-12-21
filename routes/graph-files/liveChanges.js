@@ -25,6 +25,10 @@ function readChange(raw) {
   const { id, kind } = raw ?? {};
   if (typeof id !== "string" || !UUID.test(id)) return null;
   const header = { id: id.toLowerCase(), kind };
+  if (raw.baseVersion !== undefined && (kind === "remove_nodes" || kind === "remove_edge" || kind === "connect")) {
+    if (!Number.isSafeInteger(raw.baseVersion) || raw.baseVersion < 1) return null;
+    header.baseVersion = raw.baseVersion;
+  }
   switch (kind) {
     case "apply_generation":
       return readGeneratedPatch(raw, header);
@@ -114,14 +118,14 @@ function connect(graph, change) {
   const { id, source, target, sourceHandle, targetHandle, viaTransformation, replaceEdgeId, newNode } = change;
   const { nodes, edges } = graph;
   const old = replaceEdgeId && edges.find((edge) => edge.id === replaceEdgeId);
-  if (replaceEdgeId && !old) return null;
+  if (replaceEdgeId && !old) return { error: "edge_missing" };
   const remaining = old ? edges.filter((edge) => edge.id !== old.id) : edges;
-  if (remaining.some((edge) => links(edge, source, target))) return null;
+  if (remaining.some((edge) => links(edge, source, target))) return { error: "edge_duplicate" };
   const addedNodes = newNode ? [newNode] : [];
   if (newNode && nodes.some((node) => node.id === newNode.id)) return null;
   const sourceNode = newNode?.id === source ? newNode : nodes.find((node) => node.id === source);
   const targetNode = newNode?.id === target ? newNode : nodes.find((node) => node.id === target);
-  if (!sourceNode || !targetNode) return null;
+  if (!sourceNode || !targetNode) return { error: "node_missing" };
 
   let addedEdges;
   if (viaTransformation) {
@@ -153,6 +157,11 @@ function connect(graph, change) {
       ...old, id: old?.id ?? `edge-live::${id}`, source, target, sourceHandle, targetHandle, type: "straight", data,
     }];
   }
+  const nodeIds = new Set(nodes.map(node => node.id));
+  const edgeIds = new Set(remaining.map(edge => edge.id));
+  if (addedNodes.some(node => nodeIds.has(node.id)) || addedEdges.some(edge => edgeIds.has(edge.id))) {
+    return { error: "duplicate" };
+  }
   const removedEdges = old ? [old.id] : [];
   return {
     graph: { ...graph, nodes: [...nodes, ...addedNodes], edges: [...remaining, ...addedEdges] },
@@ -169,6 +178,8 @@ function applyChange(graph, change) {
       return applyStepAlternatives(graph, change);
     case "remove_nodes": {
       const ids = new Set(change.ids);
+      const existing = new Set(nodes.map(node => node.id));
+      if (change.ids.some(id => !existing.has(id))) return { error: "node_missing" };
       for (const { id, data } of nodes) {
         if (data?.chainVariant === "alt" && ids.has(data.chainRootNodeId)) ids.add(id);
       }
@@ -224,6 +235,7 @@ function applyChange(graph, change) {
       };
     }
     case "remove_edge":
+      if (!edges.some(edge => edge.id === change.edgeId)) return { error: "edge_missing" };
       return { graph: { ...graph, edges: edges.filter((edge) => edge.id !== change.edgeId) }, change: { kind: change.kind, edgeId: change.edgeId } };
     case "connect":
       return connect(graph, change);
