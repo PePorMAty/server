@@ -143,13 +143,19 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         }
         const request = live.request;
         if (request?.baseVersion !== undefined && request.baseVersion !== version) {
-          if (request.kind !== "apply_generation") return { error: "stale_change" };
-          if (!request.relatedNodeIds || request.baseVersion > version) return { error: "stale_generation" };
+          if (!["apply_generation", "fill_card"].includes(request.kind)) return { error: "stale_change" };
+          if ((request.kind === "apply_generation" && !request.relatedNodeIds) || request.baseVersion > version) return { error: "stale_generation" };
           const { rows: [revision] } = await c.query(
             "SELECT content->'graph' AS graph FROM app.graph_revisions WHERE graph_id = $1 AND version = $2",
             [id, request.baseVersion],
           );
-          if (!unchangedBranch(revision?.graph, current.graph, request)) return { error: "stale_generation" };
+          const branch = request.kind === "fill_card" ? {
+            anchorId: request.nodeId, relatedNodeIds: [], addedNodes: [], updatedNodes: [],
+            removedNodes: [], addedEdges: [], removedEdges: [],
+          } : request;
+          if (!unchangedBranch(revision?.graph, current.graph, branch)) {
+            return { error: request.kind === "fill_card" ? "stale_card" : "stale_generation" };
+          }
         }
         if (live.node && current.graph.nodes.some((node) => node.id === live.node.id)) return { error: "duplicate" };
       }

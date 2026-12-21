@@ -81,19 +81,13 @@ function createAuthStore(pool) {
       );
       return user ? userView(user) : null;
     },
-    async activeInvite(token, email) {
-      return Boolean(await inviteOf(pool, hashToken(token), email));
-    },
-    async register({ token, email, name, organization, passwordHash }) {
+    async register({ email, name, organization, passwordHash }) {
       return transaction(pool, async (client) => {
-        const invite = await inviteOf(client, hashToken(token), email, true);
-        if (!invite) return null;
         const { rows: [user] } = await client.query(
-          `INSERT INTO app.users (email, name, organization, password_hash, last_login_at) VALUES ($1, $2, $3, $4, now())
+          `INSERT INTO app.users (email, name, organization, password_hash, last_login_at, invite_link_required) VALUES ($1, $2, $3, $4, now(), true)
            ON CONFLICT (email) DO NOTHING RETURNING ${profileFields}`, [email, name, organization, passwordHash],
         );
         if (!user) return null;
-        await consumeInvite(client, invite, user.id);
         return { user: userView(user), session: await newSession(client, user.id) };
       });
     },
@@ -157,7 +151,7 @@ function createAuthStore(pool) {
         );
         if (!rowCount) return null;
         const { rows: [recipient] } = await client.query(
-          "SELECT id FROM app.users WHERE email = $1 AND disabled_at IS NULL FOR NO KEY UPDATE", [email],
+          "SELECT id FROM app.users WHERE email = $1 AND disabled_at IS NULL AND NOT invite_link_required FOR NO KEY UPDATE", [email],
         );
         if (recipient) {
           await client.query("INSERT INTO app.graph_invite_notifications (user_id, invite_hash, created_at) VALUES ($1, $2, clock_timestamp())", [recipient.id, hash]);
