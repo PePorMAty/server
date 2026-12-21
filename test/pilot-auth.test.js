@@ -304,7 +304,21 @@ test("приглашения, JWT, ротация и доступ к пилот�
   };
   const move = { kind: "move_nodes", moves: [{ id: first.id, position: { x: 90, y: 120 } }] };
   assert.equal((await add(viewer, { id: randomUUID(), ...move })).status, 403);
-  const moved = await edit(move);
+  const moved = await edit({ ...move, moves: [{ ...move.moves[0], expectedPosition: first.position }] });
+  assert.deepEqual(moved.change, move);
+  const other = { id: second.id, position: { x: 55, y: 60 }, expectedPosition: second.position };
+  const rejectMove = async (input, code) => {
+    const response = await add(ownerCookies, { id: randomUUID(), kind: "move_nodes", ...input });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, code);
+  };
+  await rejectMove({ moves: [other, { ...first, expectedPosition: first.position }] }, "move_conflict");
+  await rejectMove({ moves: [other, newNode("product")] }, "move_removed");
+  await rejectMove({ moves: [other], baseVersion: moved.version - 1 }, "layout_conflict");
+  assert.equal((await add(editor, { id: randomUUID(), kind: "move_nodes", moves: [{ ...other, expectedPosition: {} }] })).status, 400);
+  const independent = await edit({ kind: "move_nodes", moves: [other] });
+  assert.equal(independent.version, moved.version + 1);
+  await rejectMove({ moves: moved.change.moves, baseVersion: moved.version }, "layout_conflict");
   assert.deepEqual(await legacySnapshot, [{ type: "snapshot" }]);
   assert.deepEqual(await (await add(editor, moved.operation)).json(), { version: moved.version, change: moved.change });
   assert.equal((await add(editor, { ...moved.operation, moves: [{ id: first.id, position: { x: 1, y: 2 } }] })).status, 409);
