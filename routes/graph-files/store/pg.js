@@ -136,6 +136,11 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
         if (previous) return previous.same
           ? { version: Number(previous.version), node: previous.node, change: previous.change, history: previous.history }
           : { error: "duplicate" };
+        // A chat proposal may have waited for a model response or user confirmation.
+        // Check after idempotent replay, while still holding the row lock.
+        if (live.node && live.baseVersion !== undefined && live.baseVersion !== version) {
+          return { error: "stale_change" };
+        }
         const request = live.request;
         if (request?.baseVersion !== undefined && request.baseVersion !== version) {
           if (request.kind !== "apply_generation") return { error: "stale_change" };

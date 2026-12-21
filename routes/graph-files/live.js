@@ -94,7 +94,11 @@ function createGraphLive({ config, pool }) {
     const node = req.body?.kind === undefined ? readNewNode(req.body) : null;
     const request = node ? null : readChange(req.body);
     if (!node && !request) return res.status(400).json({ error: "Недопустимые параметры правки графа." });
-    const saved = await req.graphStore.applyLiveOperation(id, { id: (node ?? request).id, node, request }, req.actor);
+    const baseVersion = node ? req.body.baseVersion : undefined;
+    if (baseVersion !== undefined && (!Number.isSafeInteger(baseVersion) || baseVersion < 1)) {
+      return res.status(400).json({ error: "Недопустимая версия графа." });
+    }
+    const saved = await req.graphStore.applyLiveOperation(id, { id: (node ?? request).id, node, request, baseVersion }, req.actor);
     if (!saved) return res.status(404).json({ error: "Граф недоступен." });
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
