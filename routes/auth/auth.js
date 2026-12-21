@@ -86,15 +86,12 @@ function createPilotAuth({ config, pool }) {
     const email = emailOf(req.body?.email);
     const name = profileText(req.body?.name, 100);
     const organization = profileText(req.body?.organization ?? "", 160);
-    const token = tokenOf(req.body?.invite);
     const password = req.body?.password;
-    if (!validEmail(email) || !name || organization === null || !validPassword(password) || !token) {
-      return res.status(400).json({ error: "Нужны имя, почта, приглашение и пароль от 12 до 128 символов." });
+    if (!validEmail(email) || !name || organization === null || !validPassword(password)) {
+      return res.status(400).json({ error: "Проверьте имя, почту, организацию и пароль от 12 до 128 символов." });
     }
-    const invalid = () => res.status(400).json({ error: "Регистрация недоступна. Проверьте приглашение и почту. Если аккаунт уже есть, войдите и примите приглашение." });
-    if (!await auth.activeInvite(token, email)) return invalid();
-    const result = await auth.register({ token, email, name, organization, passwordHash: await hashPassword(password) });
-    if (!result) return invalid();
+    const result = await auth.register({ email, name, organization, passwordHash: await hashPassword(password) });
+    if (!result) return res.status(400).json({ error: "Не удалось создать аккаунт. Если вы уже зарегистрированы, войдите." });
     sendSession(res, result);
   });
 

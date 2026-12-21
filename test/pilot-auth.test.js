@@ -145,7 +145,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   });
   assert.equal((await register(otherEmail, editorInvite)).status, 400);
   assert.equal((await register(editorEmail, editorInvite, "a".repeat(161))).status, 400);
-  const editorRegistration = await register(editorEmail, editorInvite, "  Test   Lab ");
+  const editorRegistration = await register(editorEmail, undefined, "  Test   Lab ");
   assert.equal(editorRegistration.status, 200);
   const profile = (await editorRegistration.json()).user;
   assert.equal(profile.siteRole, "user");
@@ -153,6 +153,11 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.ok(profile.createdAt && profile.lastLoginAt);
   assert.equal((await register(editorEmail, editorInvite)).status, 400);
   const editor = cookies(editorRegistration);
+  const acceptLink = (cookie, invite) => send("/auth/accept-invite", { method: "POST", cookie, body: { invite } });
+  assert.deepEqual((await (await send("/graph-files", { cookie: editor })).json()).data, []);
+  assert.equal((await send(graph, { cookie: editor })).status, 404);
+  assert.equal((await acceptLink(editor, editorInvite)).status, 204);
+  assert.equal((await acceptLink(editor, editorInvite)).status, 400);
   const updateProfile = (body) => send("/auth/profile", { method: "POST", cookie: editor, body });
   assert.equal((await updateProfile({ name: " ", organization: "" })).status, 400);
   assert.equal((await updateProfile({ name: " Participant ", organization: "New Lab", siteRole: "admin" })).status, 200);
@@ -161,7 +166,11 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal(editedProfile.siteRole, "user");
   assert.equal((await (await send(graph, { cookie: editor })).json()).liveSync, true);
   assert.equal((await toggleSync(ownerCookies, false)).status, 200);
-  const viewer = cookies(await register(viewerEmail, await invite(viewerEmail, "viewer")));
+  const viewer = cookies(await register(viewerEmail));
+  const viewerToken = await invite(viewerEmail, "viewer");
+  assert.deepEqual((await (await send("/auth/invite-notifications", { cookie: viewer })).json()).data, []);
+  assert.equal((await acceptLink(editor, viewerToken)).status, 400);
+  assert.equal((await acceptLink(viewer, viewerToken)).status, 204);
   const ownerList = (await (await send("/graph-files", { cookie: ownerCookies })).json()).data;
   assert.deepEqual(ownerList.map(({ id }) => id).sort(), [legacyId, id, file].sort());
   assert.deepEqual(ownerList.filter((g) => g.shared).map((g) => [g.id, g.pilotRole]), [[id, "owner"]]);
@@ -442,7 +451,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   await waitForMessages(previousClient, done);
   const oldCardFallback = waitForMessages(previousClient, (messages) => messages.some(({ type }) => type === "snapshot"));
   const fillCard = {
-    id: randomUUID(), kind: "fill_card", nodeId: modelNode.id, expectedLabel: modelNode.data.label,
+    id: randomUUID(), kind: "fill_card", baseVersion: committed.version, nodeId: modelNode.id, expectedLabel: modelNode.data.label,
     card: { technology_name: "Технология из карточки", equipment: "Оборудование" }, cardKind: "transformation", label: "Технология из карточки",
   };
   assert.equal((await add(viewer, fillCard)).status, 403);
@@ -453,6 +462,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(collectNodes(await sawCard), [savedCard]);
   assert.deepEqual(await oldCardFallback, [{ type: "snapshot" }]);
   assert.deepEqual(savedCard.change.fields.productCard, fillCard.card);
+  await rejectStructure({ ...fillCard, expectedLabel: fillCard.label }, "stale_card");
   assert.equal(savedCard.change.fields.productCardStatus, "succeeded");
   assert.equal(savedCard.change.fields.label, fillCard.label);
 

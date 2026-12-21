@@ -1,7 +1,7 @@
 const { readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives } = require("./generatedPatch");
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const CARD_FIELDS = ["label", "description", "aggregatedDescription"];
+const CARD_FIELDS = ["label", "description", "aggregatedDescription", "industry", "mainPurpose"];
 const MAX_NODES = 2000;
 const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 512;
 const validPosition = (position) => [position?.x, position?.y].every((n) => Number.isFinite(n) && Math.abs(n) <= 1_000_000);
@@ -25,7 +25,7 @@ function readChange(raw) {
   const { id, kind } = raw ?? {};
   if (typeof id !== "string" || !UUID.test(id)) return null;
   const header = { id: id.toLowerCase(), kind };
-  if (raw.baseVersion !== undefined && (kind === "remove_nodes" || kind === "remove_edge" || kind === "connect")) {
+  if (raw.baseVersion !== undefined && (kind === "fill_card" || kind === "remove_nodes" || kind === "remove_edge" || kind === "connect")) {
     if (!Number.isSafeInteger(raw.baseVersion) || raw.baseVersion < 1) return null;
     header.baseVersion = raw.baseVersion;
   }
