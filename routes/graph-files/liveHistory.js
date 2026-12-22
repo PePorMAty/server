@@ -32,8 +32,10 @@ function describeLiveHistory(graph, node, change) {
         details: renamed ? `«${label(nodeId)}» → «${fields.label}»` : labels([nodeId]), nodeIds: [nodeId],
       };
     }
+    case "share_sources":
+      return { kind: "edit", title: "Найдены источники", details: labels([change.nodeId]), nodeIds: [change.nodeId] };
     case "fill_card":
-      return { kind: "edit", title: "Карточка заполнена", details: labels([change.nodeId]), nodeIds: [change.nodeId] };
+      return { kind: "edit", title: change.fields?.codeOverrides ? "Изменены коды продукта" : "Карточка заполнена", details: labels([change.nodeId]), nodeIds: [change.nodeId] };
     case "connect": {
       const nodeIds = [...new Set(change.addedEdges.flatMap(({ source, target }) => [source, target]))];
       return { kind: "link", title: change.removedEdges.length ? "Связь изменена" : "Связь добавлена", nodeIds };

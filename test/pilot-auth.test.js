@@ -249,7 +249,7 @@ test("приглашения, JWT, ротация и доступ к пилот�
   const cursorViewer = connect(viewer, 4, "4", true);
   const cursorReady = (messages) => messages.some(({ type, cursors }) => type === "ready" && cursors);
   await Promise.all([waitForMessages(cursorEditor, cursorReady), waitForMessages(cursorViewer, cursorReady)]);
-  const position = { x: 90, y: 120, nodeId: first.id };
+  const position = { x: 90, y: 120, nodeId: first.id, hoverId: first.id, rx: 0.3, ry: 0.8, focus: true };
   const cursorMessage = (messages) => messages.find(({ type }) => type === "cursor");
   const remoteCursor = waitForMessages(cursorViewer, cursorMessage);
   cursorEditor.send(JSON.stringify({ type: "cursor", userId: "spoofed", position }));

@@ -1,5 +1,6 @@
 const { readGeneratedPatch, applyGeneratedPatch, readStepAlternatives, applyStepAlternatives } = require("./generatedPatch");
 
+const { readProduct, applyProduct } = require("./sharedProduct");
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const CARD_FIELDS = ["label", "description", "aggregatedDescription", "industry", "mainPurpose"];
 const MAX_NODES = 2000;
@@ -30,6 +31,8 @@ function readChange(raw) {
     header.baseVersion = raw.baseVersion;
   }
   switch (kind) {
+    case "set_code":
+    case "share_sources": return readProduct(raw, header);
     case "apply_generation":
       return readGeneratedPatch(raw, header);
     case "replace_step_alternatives":
@@ -169,7 +172,8 @@ function connect(graph, change) {
   };
 }
 
-function applyChange(graph, change) {
+function applyChange(graph, change, state) {
+  if (["set_code", "share_sources"].includes(change.kind)) return applyProduct(graph, change, state);
   const { nodes, edges } = graph;
   switch (change.kind) {
     case "apply_generation":

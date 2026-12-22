@@ -102,6 +102,7 @@ function createGraphLive({ config, pool }) {
     if (!saved) return res.status(404).json({ error: "Граф недоступен." });
     if (saved.error === "forbidden") return res.status(403).json({ error: "Недостаточно прав для изменения графа." });
     if (saved.error === "live_disabled") return res.status(404).json({ error: "Совместное редактирование недоступно." });
+    if (saved.error === "code_conflict") return res.status(409).json({ error: "Код уже изменён другим участником. Проверьте новое значение." });
     if (saved.error === "duplicate") return res.status(409).json({ error: "Номер операции уже занят." });
     if (saved.error === "stale_generation") return res.status(409).json({ code: "stale_generation", error: "Ветка изменилась или исходная версия недоступна. Повторите построение для текущего графа." });
     if (saved.error === "stale_card") return res.status(409).json({ code: "stale_card", error: "Карточка или её связи изменились. Проверьте узел и повторите запрос." });
@@ -173,7 +174,7 @@ function createGraphLive({ config, pool }) {
       if (sockets.clients.size >= 120) return reject("503 Service Unavailable");
       const protocol = Number(url.searchParams.get("protocol"));
       const version = protocol === 4 && url.searchParams.get("cursors") === "1"
-        ? 5 : [2, 3, 4].includes(protocol) ? protocol : 1;
+        ? (url.searchParams.get("sources") === "1" ? 6 : 5) : [2, 3, 4].includes(protocol) ? protocol : 1;
       sockets.handleUpgrade(req, socket, head, (ws) => subscribe(ws, id, after, claims, version));
     });
   }
@@ -184,6 +185,16 @@ function createGraphLive({ config, pool }) {
     let queued = false;
     let ready = false;
     let lastCursorAt = 0;
+    let pendingPosition;
+    let cursorTimer;
+    function flushPosition() {
+      cursorTimer = undefined;
+      if (!pendingPosition || ws.readyState !== WebSocket.OPEN || claims.exp * 1000 <= Date.now()) return;
+      lastCursorAt = Date.now();
+      room.cursors.set(claims.sub, { socket: ws, position: pendingPosition });
+      broadcastCursor(pendingPosition);
+      pendingPosition = undefined;
+    }
     let alive = true;
     let lastActivity;
     let balancesVersion;
@@ -203,6 +214,9 @@ function createGraphLive({ config, pool }) {
     }
 
     function clearCursor() {
+      clearTimeout(cursorTimer);
+      cursorTimer = undefined;
+      pendingPosition = undefined;
       if (room.cursors.get(claims.sub)?.socket !== ws) return;
       room.cursors.delete(claims.sub);
       broadcastCursor(null);
@@ -222,7 +236,7 @@ function createGraphLive({ config, pool }) {
         const version = Number(page.version);
         const gap = cursor > version || (cursor < version && (!operations.length || operations.some((op, i) => Number(op.version) !== cursor + i + 1)));
         const unsupported = operations.some(({ change }) => change && (protocol === 1 ||
-          (protocol < 3 && change.kind === "apply_generation") || (protocol < 4 && change.kind === "fill_card")));
+          (protocol < 6 && change.kind === "share_sources") || (protocol < 3 && change.kind === "apply_generation") || (protocol < 4 && change.kind === "fill_card")));
         if (gap || unsupported) {
           ws.send(JSON.stringify({ type: "snapshot" }));
           ws.close(4009);
@@ -285,15 +299,19 @@ function createGraphLive({ config, pool }) {
       try { message = JSON.parse(raw.toString()); } catch { ws.close(1008); return; }
       if (message?.type !== "cursor") { ws.close(1008); return; }
       if (message.position === null) { clearCursor(); return; }
-      const { x, y, nodeId } = message.position ?? {};
+      const { x, y, nodeId, hoverId, rx, ry, hidden, focus } = message.position ?? {};
       if (!isCoordinate(x) || !isCoordinate(y) ||
-          (nodeId !== undefined && (typeof nodeId !== "string" || nodeId.length > 255))) return;
-      const now = Date.now();
-      if (now - lastCursorAt < CURSOR_INTERVAL_MS) return;
-      lastCursorAt = now;
-      const position = { x, y, ...(nodeId && { nodeId }) };
-      room.cursors.set(claims.sub, { socket: ws, position });
-      broadcastCursor(position);
+          (nodeId !== undefined && (typeof nodeId !== "string" || nodeId.length > 512))) return;
+      const anchored = typeof hoverId === "string" && hoverId && hoverId.length <= 512 &&
+        [rx, ry].every(n => Number.isFinite(n) && n >= 0 && n <= 1);
+      pendingPosition = { x, y, ...(nodeId && { nodeId }), ...(hidden === true && { hidden }),
+        ...(focus === true && { focus }), ...(anchored && { hoverId, rx, ry }) };
+      // Deliver the final selection even when two packets arrive together.
+      if (!cursorTimer) {
+        const wait = CURSOR_INTERVAL_MS - (Date.now() - lastCursorAt);
+        if (wait > 0) cursorTimer = setTimeout(flushPosition, wait);
+        else flushPosition();
+      }
     });
     ws.on("close", () => {
       clearInterval(poll);

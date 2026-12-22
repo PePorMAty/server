@@ -44,3 +44,48 @@ test("Построение учитывает правки карточек, а�
   assert.equal(unchangedBranch(undefined, graph, request), false);
   assert.equal(unchangedBranch(graph, { nodes: nodes.slice(1), edges: [] }, request), false);
 });
+
+test("Общие коды изменяются независимо, устаревшая запись отклоняется", () => {
+  const graph = { nodes: [{ id: "p", type: "product", data: {} }], edges: [] };
+  const set = (codeKind, value, expected = null) => readChange({ kind: "set_code", id: randomUUID(), nodeId: "p", codeKind, expected, value });
+  const a = { code: "20.14", name: "A" };
+  const b = { code: "123", name: null };
+  const first = applyChange(graph, set("okpd2", a));
+  const second = applyChange(first.graph, set("tnved", b));
+  assert.deepEqual(second.change.fields.codeOverrides, { okpd2: a, tnved: b });
+  assert.equal(applyChange(second.graph, set("okpd2", b)).error, "code_conflict");
+  assert.deepEqual(applyChange(second.graph, set("okpd2", null, a)).change.fields.codeOverrides, { tnved: b });
+  assert.equal(set("__proto__", a), null);
+});
+
+test("Источники поиска сохраняются по продукту и направлению без дублей", () => {
+  const graph = { nodes: [{ id: "p", type: "product", data: { label: "н-Бутан" } }], edges: [] };
+  const search = url => readChange({ kind: "share_sources", id: randomUUID(), nodeId: "p", direction: "up", productName: "н-Бутан", sources: [{ url }] });
+  const first = applyChange(graph, search("https://a.org"));
+  const next = applyChange(graph, search("https://b.org"), first);
+  const last = applyChange(graph, search("https://a.org"), next);
+  assert.equal(last.change.entry.sources.length, 2);
+  assert.deepEqual(last.sources.pool["н бутан::up"], last.change.entry);
+  assert.deepEqual(last.sources.seqCounter, { up: 1, down: 0 });
+  assert.equal(search("javascript:alert(1)"), null);
+  assert.equal(applyChange(graph, { ...search("https://a.org"), productName: "Пропан" }), null);
+});
+
+test("Одновременный запуск того же этапа отклоняется до ответа, другой продукт доступен", () => {
+  const { EventEmitter } = require("node:events");
+  const gate = require("../routes/step/liveGate")({
+    guardLibrary: (req, res, next) => next(),
+    guardGraph: (req, res, next) => { req.liveSync = true; next(); },
+  });
+  const start = liveNodeId => {
+    const res = Object.assign(new EventEmitter(), { status(n) { this.code = n; return this; }, json() {} });
+    gate({ params: {}, path: "/build", body: { liveNodeId, liveGraphId: "g", direction: "up" } }, res, () => { res.code = 200; });
+    return res;
+  };
+  const first = start("p");
+  assert.equal(first.code, 200);
+  assert.equal(start("p").code, 409);
+  assert.equal(start("q").code, 200);
+  first.emit("finish");
+  assert.equal(start("p").code, 200);
+});
