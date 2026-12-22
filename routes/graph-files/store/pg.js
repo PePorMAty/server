@@ -170,6 +170,14 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
           : applyChange(current.graph, live.request, current.state);
         if (!result) return { error: "stale_change" };
         if (result.error) return result;
+        if (live.request?.stepTaskId) {
+          const claimed = await c.query(`UPDATE app.graph_build_activity SET stage='done', draft=NULL,
+            expires_at=now()+interval '20 seconds', draft_revision=draft_revision+1
+            WHERE graph_id=$1 AND actor_id=$2 AND task_id=$3 AND node_id=$4 AND draft_revision>0
+            AND stage='applying' AND expires_at>now() AND draft->>'step' IS NOT NULL AND draft->>'version'=$5`,
+          [id, actor, live.request.stepTaskId, live.request.anchorId, String(live.request.baseVersion)]);
+          if (!claimed.rowCount) return { error: "stale_generation" };
+        }
         const { graph } = result;
         change = result.change ?? null;
         const state = { ...current.state };

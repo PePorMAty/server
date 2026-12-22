@@ -17,7 +17,7 @@ function readActivity(body) {
 async function writeActivity(pool, graphId, actor, { taskId, nodeId, kind, stage, direction, relatedNodeIds }) {
   return transaction(pool, async (db) => {
     if (stage === "clear") {
-      await db.query("DELETE FROM app.graph_build_activity WHERE graph_id = $1 AND actor_id = $2 AND task_id = $3", [graphId, actor, taskId]);
+      await db.query("DELETE FROM app.graph_build_activity WHERE graph_id = $1 AND actor_id = $2 AND task_id = $3 AND draft_revision=0", [graphId, actor, taskId]);
       return true;
     }
 
@@ -28,13 +28,13 @@ async function writeActivity(pool, graphId, actor, { taskId, nodeId, kind, stage
        FROM app.graphs g JOIN app.graph_access a ON a.graph_id = g.id AND a.user_id = $2
        WHERE g.id = $1 AND g.live_sync AND g.deleted_at IS NULL AND g.workspace_id = $8 AND a.role IN ('owner', 'editor')
        ON CONFLICT (graph_id, actor_id, task_id) DO UPDATE SET stage = EXCLUDED.stage, expires_at = EXCLUDED.expires_at,
-         direction = EXCLUDED.direction, related_node_ids = EXCLUDED.related_node_ids`,
+         direction = EXCLUDED.direction, related_node_ids = EXCLUDED.related_node_ids WHERE graph_build_activity.draft_revision=0`,
       [graphId, actor, taskId, nodeId, kind, stage, expiresIn, PILOT_WORKSPACE, direction ?? null, relatedNodeIds],
     );
     if (!rowCount) return false;
     await db.query(
       `DELETE FROM app.graph_build_activity
-       WHERE graph_id = $1 AND (expires_at <= now() OR (actor_id = $2 AND task_id IN (
+       WHERE graph_id = $1 AND draft_revision=0 AND (expires_at <= now() OR (actor_id = $2 AND task_id IN (
          SELECT task_id FROM app.graph_build_activity WHERE graph_id = $1 AND actor_id = $2
          ORDER BY expires_at DESC, task_id DESC OFFSET 12
        )))`,
