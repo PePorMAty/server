@@ -437,6 +437,23 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.equal((await add(editor, { ...generated, baseVersion: generated.baseVersion - 1 })).status, 409);
   assert.equal((await add(editor, { ...generated, addedEdges: [{ id: randomUUID(), source: first.id, target: "absent" }] })).status, 409);
   assert.equal((await (await send(graph, { cookie: editor })).json()).graph.nodes.length, 2);
+  const shared = { ...buildTask, taskId: randomUUID(), relatedNodeIds: [], shared: true, stage: "building" };
+  assert.equal((await activity(ownerCookies, shared)).status, 204);
+  assert.equal((await activity(editor, { ...shared, taskId: randomUUID() })).status, 409);
+  const draft = { version: cleanup.version, label: "Продукт", branch: "[]", text: "Обобщение",
+    step: { transformation: { id: "tr", name: "Шаг" }, inputProducts: [], outputProducts: [] } };
+  assert.equal((await activity(ownerCookies, { ...shared, stage: "review", draft })).status, 204);
+  const link = graph + "/live-step/" + shared.taskId;
+  const stepSnapshot = await (await send(link, { cookie: viewer })).json();
+  assert.equal(stepSnapshot.draft.text, draft.text);
+  const handoff = cookie => send(link, { method: "POST", cookie, body: { recipient: profile.id, revision: stepSnapshot.revision } });
+  assert.equal((await handoff(viewer)).status, 403);
+  assert.equal((await handoff(ownerCookies)).status, 204);
+  assert.equal((await handoff(ownerCookies)).status, 409);
+  assert.equal((await activity(ownerCookies, { ...shared, stage: "applying" })).status, 409);
+  assert.equal((await activity(editor, { ...shared, stage: "applying" })).status, 204);
+  generated.stepTaskId = shared.taskId;
+  assert.equal((await add(ownerCookies, generated)).status, 409);
   const sawPatch = waitForMessages(watchingBuild, (messages) => collectNodes(messages).length > 0);
   const sawFallback = waitForMessages(oldClient, (messages) => messages.some(({ type }) => type === "snapshot"));
   const committed = await (await add(editor, generated)).json();
@@ -444,6 +461,8 @@ test("приглашения, JWT, ротация и доступ к пилот�
   assert.deepEqual(await sawFallback, [{ type: "snapshot" }]);
   assert.equal(committed.version, generated.baseVersion + 1);
   assert.deepEqual(await (await add(editor, generated)).json(), committed);
+  assert.equal((await send(link, { cookie: editor })).status, 404);
+  assert.equal((await activity(editor, { ...shared, stage: "clear" })).status, 204);
   assert.equal((await activity(editor, { ...buildTask, stage: "done" })).status, 204);
   assert.equal((await activity(editor, { ...buildTask, stage: "clear" })).status, 204);
 

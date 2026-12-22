@@ -6,6 +6,7 @@ const { safeId } = require("./utils");
 const { readNewNode, readChange } = require("./liveChanges");
 const { readActivity, writeActivity } = require("./buildActivity");
 
+const { writeStep, installDrafts } = require("./stepDraft");
 const PAGE_SIZE = 50;
 const LIVE_PATH = "/api/graph-files/live-events";
 const CURSOR_INTERVAL_MS = 44;
@@ -31,9 +32,11 @@ async function readPage(pool, id, after, claims, protocol) {
           LEFT JOIN app.users author ON author.id = h.user_id
           WHERE o.graph_id = g.id AND o.version > $2 ORDER BY o.version LIMIT $6
         ) p) AS operations,
-       CASE WHEN $7 THEN (SELECT jsonb_agg(q ORDER BY q."taskId") FROM (
+       CASE WHEN $7 THEN (SELECT jsonb_agg((to_jsonb(q) - 'shared') || q.shared ORDER BY q."taskId") FROM (
          SELECT t.task_id AS "taskId", t.node_id AS "nodeId", author.name AS "actorName", t.kind, t.stage,
-                t.direction, t.related_node_ids AS "relatedNodeIds"
+                t.direction, t.related_node_ids AS "relatedNodeIds",
+                CASE WHEN t.draft_revision>0 THEN jsonb_build_object('actorId', t.actor_id, 'revision', t.draft_revision,
+                  'result', t.draft_kind) ELSE '{}'::jsonb END AS shared
          FROM app.graph_build_activity t
          JOIN app.users author ON author.id = t.actor_id AND author.disabled_at IS NULL
          JOIN app.graph_access member ON member.graph_id = t.graph_id AND member.user_id = t.actor_id
@@ -145,12 +148,17 @@ function createGraphLive({ config, pool }) {
     res.json(operationOf({ ...saved, history }, req.query.history === "1"));
   });
 
+  installDrafts(router, pool, refreshRoom);
   router.post("/:id/live-build-activity", async (req, res) => {
     const { id } = req.params;
     if (!req.liveSync) return res.sendStatus(404);
     const activity = readActivity(req.body);
     if (!activity) return res.sendStatus(400);
-    if (!await writeActivity(pool, id, req.actor, activity)) return res.sendStatus(403);
+    if (req.body.shared === true) {
+      if (!await writeStep(pool, id, req.actor, activity, req.body.draft)) {
+        return res.status(409).json({ error: "Управление шагом недоступно. Проверьте текущий этап в строке запросов." });
+      }
+    } else if (!await writeActivity(pool, id, req.actor, activity)) return res.sendStatus(403);
     refreshRoom(id);
     res.status(204).end();
   });

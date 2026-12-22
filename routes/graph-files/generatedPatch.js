@@ -16,6 +16,8 @@ const validEdge = (edge) => object(edge) && [edge.id, edge.source, edge.target].
 
 function readGeneratedPatch(raw, header) {
   const { baseVersion, anchorId, addedNodes, addedEdges, removedNodes, removedEdges, updatedNodes } = raw;
+  if (raw.stepTaskId !== undefined && (typeof raw.stepTaskId !== "string" ||
+      !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(raw.stepTaskId))) return null;
   if (raw.relatedNodeIds !== undefined && !arrayOf(raw.relatedNodeIds, validId)) return null;
   if (!Number.isSafeInteger(baseVersion) || baseVersion < 1 || !validId(anchorId) ||
       !arrayOf(addedNodes, validNode) || !arrayOf(addedEdges, validEdge) ||
@@ -28,6 +30,7 @@ function readGeneratedPatch(raw, header) {
       Buffer.byteLength(JSON.stringify(raw)) > JSON_LIMIT) return null;
 
   return {
+    ...(raw.stepTaskId && { stepTaskId: raw.stepTaskId }),
     ...(raw.relatedNodeIds && { relatedNodeIds: [...new Set(raw.relatedNodeIds)] }),
     ...header, baseVersion, anchorId, removedNodes: [...new Set(removedNodes)], removedEdges: [...new Set(removedEdges)],
     updatedNodes: updatedNodes.map(({ id, position, data }) => ({ id, position, data })),
