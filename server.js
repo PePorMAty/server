@@ -170,6 +170,7 @@ app.locals.refreshGraphLive = liveGraphs.refreshRoom;
 app.use("/api/graph-files", graphBalances);
 app.use("/api/graph-files", graphProductIds);
 app.use("/api/graphs", fillCardRouter);
+app.post(["sources", "aggregate", "build"].map(stage => "/api/graphs/gpt/step/" + stage), require("./routes/step/liveGate")(pilotAuth));
 app.use("/api/graphs", stepSources);
 app.use("/api/graphs", stepAggregate);
 app.use("/api/graphs", stepBuild);

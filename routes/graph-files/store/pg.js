@@ -167,12 +167,13 @@ function createPgStore({ pool, workspaceId = LIBRARY_WORKSPACE, revisionsKeep = 
       if (live) {
         const result = live.node
           ? { graph: { ...current.graph, nodes: [...current.graph.nodes, live.node] } }
-          : applyChange(current.graph, live.request);
+          : applyChange(current.graph, live.request, current.state);
         if (!result) return { error: "stale_change" };
         if (result.error) return result;
         const { graph } = result;
         change = result.change ?? null;
         const state = { ...current.state };
+        if (result.sources) state.sources = result.sources;
         if (!change || change.kind === "remove_nodes" || change.kind === "connect" || change.kind === "remove_edge" || change.kind === "apply_generation") {
           const outgoing = new Set(graph.edges.map((edge) => edge.source));
           state.leaf_nodes = graph.nodes.filter((node) => !outgoing.has(node.id)).map((node) => node.id);
